@@ -11,118 +11,27 @@ use std::{borrow::Cow, cmp::Reverse, io};
 use bytes::BufMut;
 
 use crate::{
-    constants::{
-        ColumnFlags, ColumnType, Command, CursorType, MAX_PAYLOAD_LEN, StmtExecuteParamFlags,
-    },
-    io::{BufMutExt, ParseBuf},
+    constants::{ColumnType, Command, CursorType, MAX_PAYLOAD_LEN, StmtExecuteParamFlags},
+    io::ParseBuf,
     misc::{
-        lenenc_str_len,
         raw::{Const, RawInt, int::LeU32},
         unexpected_buf_eof,
     },
     packets::ComStmtSendLongData,
+    param::{Param, ParamData, ParamError, ParamType, ServerFlavor},
     proto::{MyDeserialize, MySerialize},
-    value::{BinValue, Value, ValueDeserializer},
+    value::Value,
 };
 
 mod tests;
 
 /// A single parameter of a prepared statement.
 ///
-/// `StmtParam` keeps the value in its logical form together with the wire type that should be
-/// sent to the server. The actual encoding is performed by [`StmtExecuteParams`].
+/// A [`Param`] together with the long data policy.
 #[derive(Debug, Clone, PartialEq)]
 pub struct StmtParam<'a> {
-    data: StmtParamData<'a>,
-    kind: StmtParamKind,
+    param: Param<'a>,
     long_data: LongDataMode,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-enum StmtParamKind {
-    /// Logical type; the wire type depends on [`ServerFlavor`].
-    Typed(StmtParamType),
-    /// Escape hatch: `value` is already in the wire format expected for `column_type`.
-    Raw {
-        column_type: ColumnType,
-        flags: StmtExecuteParamFlags,
-    },
-}
-
-/// Value of a [`StmtParam`].
-#[derive(Debug, Clone, PartialEq)]
-pub enum StmtParamData<'a> {
-    Null,
-    Bytes(Cow<'a, [u8]>),
-    Int(i64),
-    UInt(u64),
-    Float(f32),
-    Double(f64),
-    Date {
-        year: u16,
-        month: u8,
-        day: u8,
-    },
-    DateTime {
-        year: u16,
-        month: u8,
-        day: u8,
-        hour: u8,
-        minute: u8,
-        second: u8,
-        micros: u32,
-    },
-    Time {
-        negative: bool,
-        days: u32,
-        hours: u8,
-        minutes: u8,
-        seconds: u8,
-        micros: u32,
-    },
-}
-
-/// Logical type of a [`StmtParam`].
-///
-/// This is a curated subset of [`ColumnType`]: the server accepts only some type codes for
-/// parameters, and for numeric codes the width of the value must match the code.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum StmtParamType {
-    Null,
-
-    Tiny,
-    Short,
-    Long,
-    LongLong,
-
-    UTiny,
-    UShort,
-    ULong,
-    ULongLong,
-
-    Float,
-    Double,
-
-    /// `MYSQL_TYPE_NEWDECIMAL`; the value is a length-encoded string.
-    Decimal,
-
-    /// `MYSQL_TYPE_DATE`; the value is a length-prefixed date.
-    Date,
-    /// `MYSQL_TYPE_DATETIME`.
-    DateTime,
-    /// `MYSQL_TYPE_TIMESTAMP`.
-    Timestamp,
-    /// `MYSQL_TYPE_TIME`.
-    Time,
-
-    /// `MYSQL_TYPE_VAR_STRING`.
-    VarString,
-    /// `MYSQL_TYPE_STRING`.
-    String,
-    /// `MYSQL_TYPE_BLOB` (binary collation).
-    Blob,
-    /// `MYSQL_TYPE_JSON` on MySQL; mapped to `VAR_STRING` on MariaDB.
-    Json,
 }
 
 /// Long data policy of a single parameter.
@@ -141,27 +50,6 @@ pub enum LongDataMode {
     External,
 }
 
-/// Server behavior that affects the wire type mapping.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum ServerFlavor {
-    #[default]
-    MySql,
-    MariaDb,
-}
-
-/// Errors of [`StmtParam::as_type`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-pub enum StmtParamError {
-    #[error("type {ty:?} is incompatible with value kind {kind}")]
-    IncompatibleType {
-        ty: StmtParamType,
-        kind: &'static str,
-    },
-
-    #[error("value is out of range for type {ty:?}")]
-    OutOfRange { ty: StmtParamType },
-}
-
 /// Errors of [`StmtExecuteRequestBuilder::build`].
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum StmtExecuteError {
@@ -175,7 +63,7 @@ pub enum StmtExecuteError {
     PayloadTooLarge { needed: usize, limit: usize },
 
     #[error("parameter {index}: type {ty:?} does not support long data")]
-    LongDataNotSupported { index: usize, ty: StmtParamType },
+    LongDataNotSupported { index: usize, ty: ParamType },
 
     #[error("parameter {index}: NULL cannot be sent as long data")]
     NullWithLongData { index: usize },
@@ -208,94 +96,58 @@ pub enum StmtExecuteMetadataError {
 impl<'a> StmtParam<'a> {
     /// SQL `NULL`; the wire type is `MYSQL_TYPE_NULL`.
     pub fn null() -> Self {
-        Self {
-            data: StmtParamData::Null,
-            kind: StmtParamKind::Typed(StmtParamType::Null),
-            long_data: LongDataMode::Auto,
-        }
+        Self::new(Param::null())
     }
 
     /// SQL `NULL` with an explicit wire type.
     ///
     /// The server ignores the type of a `NULL` parameter, but `NEW_PARAMS_BOUND = 0` reuses the
     /// type from the previous execute. Use this method when a nullable column must keep stable
-    /// metadata across a stream (for example, `null_as(StmtParamType::VarString)`).
-    pub fn null_as(ty: StmtParamType) -> Self {
-        Self {
-            data: StmtParamData::Null,
-            kind: StmtParamKind::Typed(ty),
-            long_data: LongDataMode::Auto,
-        }
+    /// metadata across a stream (for example, `null_as(ParamType::VarString)`).
+    pub fn null_as(ty: ParamType) -> Self {
+        Self::new(Param::null_as(ty))
     }
 
     /// String in the connection encoding (`MYSQL_TYPE_VAR_STRING`).
     pub fn bytes(value: impl Into<Cow<'a, [u8]>>) -> Self {
-        Self::with_bytes(StmtParamType::VarString, value)
+        Self::new(Param::bytes(value))
     }
 
     /// Binary data (`MYSQL_TYPE_BLOB`, binary collation).
     pub fn blob(value: impl Into<Cow<'a, [u8]>>) -> Self {
-        Self::with_bytes(StmtParamType::Blob, value)
+        Self::new(Param::blob(value))
     }
 
     /// JSON value; `MYSQL_TYPE_JSON` on MySQL, `MYSQL_TYPE_VAR_STRING` on MariaDB.
     pub fn json(value: impl Into<Cow<'a, [u8]>>) -> Self {
-        Self::with_bytes(StmtParamType::Json, value)
-    }
-
-    fn with_bytes(ty: StmtParamType, value: impl Into<Cow<'a, [u8]>>) -> Self {
-        Self {
-            data: StmtParamData::Bytes(value.into()),
-            kind: StmtParamKind::Typed(ty),
-            long_data: LongDataMode::Auto,
-        }
+        Self::new(Param::json(value))
     }
 
     /// Signed integer; `LONGLONG` by default.
     pub fn int(value: i64) -> Self {
-        Self {
-            data: StmtParamData::Int(value),
-            kind: StmtParamKind::Typed(StmtParamType::LongLong),
-            long_data: LongDataMode::Auto,
-        }
+        Self::new(Param::int(value))
     }
 
     /// Unsigned integer; `LONGLONG` with the `UNSIGNED` flag by default.
     pub fn uint(value: u64) -> Self {
-        Self {
-            data: StmtParamData::UInt(value),
-            kind: StmtParamKind::Typed(StmtParamType::ULongLong),
-            long_data: LongDataMode::Auto,
-        }
+        Self::new(Param::uint(value))
     }
 
     pub fn float(value: f32) -> Self {
-        Self {
-            data: StmtParamData::Float(value),
-            kind: StmtParamKind::Typed(StmtParamType::Float),
-            long_data: LongDataMode::Auto,
-        }
+        Self::new(Param::float(value))
     }
 
     pub fn double(value: f64) -> Self {
-        Self {
-            data: StmtParamData::Double(value),
-            kind: StmtParamKind::Typed(StmtParamType::Double),
-            long_data: LongDataMode::Auto,
-        }
+        Self::new(Param::double(value))
     }
 
     /// Decimal value as a string (`MYSQL_TYPE_NEWDECIMAL`).
     pub fn decimal(value: impl Into<Cow<'a, [u8]>>) -> Self {
-        Self::with_bytes(StmtParamType::Decimal, value)
+        Self::new(Param::decimal(value))
     }
 
     pub fn date(year: u16, month: u8, day: u8) -> Self {
-        Self {
-            data: StmtParamData::Date { year, month, day },
-            kind: StmtParamKind::Typed(StmtParamType::Date),
-            long_data: LongDataMode::Auto,
-        }
+        Self::new(Param::date(year, month, day))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -308,19 +160,9 @@ impl<'a> StmtParam<'a> {
         second: u8,
         micros: u32,
     ) -> Self {
-        Self {
-            data: StmtParamData::DateTime {
-                year,
-                month,
-                day,
-                hour,
-                minute,
-                second,
-                micros,
-            },
-            kind: StmtParamKind::Typed(StmtParamType::DateTime),
-            long_data: LongDataMode::Auto,
-        }
+        Self::new(Param::datetime(
+            year, month, day, hour, minute, second, micros,
+        ))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -332,44 +174,25 @@ impl<'a> StmtParam<'a> {
         seconds: u8,
         micros: u32,
     ) -> Self {
+        Self::new(Param::time(negative, days, hours, minutes, seconds, micros))
+    }
+
+    /// Wraps a parameter with the default long data policy ([`LongDataMode::Auto`]).
+    pub fn new(param: Param<'a>) -> Self {
         Self {
-            data: StmtParamData::Time {
-                negative,
-                days,
-                hours,
-                minutes,
-                seconds,
-                micros,
-            },
-            kind: StmtParamKind::Typed(StmtParamType::Time),
+            param,
             long_data: LongDataMode::Auto,
         }
     }
 
-    /// Changes the logical type, checking compatibility and the value range.
-    ///
-    /// For example, `StmtParam::int(42).as_type(StmtParamType::Long)` re-encodes the value as
-    /// 4 bytes, while `StmtParam::int(1 << 40).as_type(StmtParamType::Long)` returns
-    /// [`StmtParamError::OutOfRange`].
-    pub fn as_type(self, ty: StmtParamType) -> Result<Self, StmtParamError> {
-        let Self {
-            data,
-            kind,
-            long_data,
-        } = self;
+    /// Returns the underlying [`Param`].
+    pub fn param(&self) -> &Param<'a> {
+        &self.param
+    }
 
-        let data = match kind {
-            StmtParamKind::Typed(current) => convert_data(data, current, ty)?,
-            StmtParamKind::Raw { .. } => {
-                return Err(StmtParamError::IncompatibleType { ty, kind: "raw" });
-            }
-        };
-
-        Ok(Self {
-            data,
-            kind: StmtParamKind::Typed(ty),
-            long_data,
-        })
+    /// Consumes the parameter and returns its [`Param`].
+    pub fn into_param(self) -> Param<'a> {
+        self.param
     }
 
     /// Sets the long data policy.
@@ -389,10 +212,9 @@ impl<'a> StmtParam<'a> {
     /// The parameter carries no value; [`StmtExecuteParams::long_data`] emits no chunks for it,
     /// and [`StmtExecuteParams`] excludes it from the inline section. The user must send the data
     /// before execute.
-    pub fn external_long_data(ty: StmtParamType) -> Self {
+    pub fn external_long_data(ty: ParamType) -> Self {
         Self {
-            data: StmtParamData::Bytes(Cow::Borrowed(&[])),
-            kind: StmtParamKind::Typed(ty),
+            param: Param::empty(ty),
             long_data: LongDataMode::External,
         }
     }
@@ -407,27 +229,30 @@ impl<'a> StmtParam<'a> {
         flags: StmtExecuteParamFlags,
         value: impl Into<Cow<'a, [u8]>>,
     ) -> Self {
-        Self {
-            data: StmtParamData::Bytes(value.into()),
-            kind: StmtParamKind::Raw { column_type, flags },
-            long_data: LongDataMode::Auto,
-        }
+        Self::new(Param::raw(column_type, flags, value))
+    }
+
+    /// Changes the logical type, checking compatibility and the value range.
+    ///
+    /// The long data policy is preserved.
+    pub fn as_type(self, ty: ParamType) -> Result<Self, ParamError> {
+        Ok(Self {
+            param: self.param.as_type(ty)?,
+            long_data: self.long_data,
+        })
     }
 
     /// Returns the parameter data.
     ///
     /// Parameters created by [`StmtParam::external_long_data`] carry no data and return an empty
     /// `Bytes` variant.
-    pub fn data(&self) -> &StmtParamData<'a> {
-        &self.data
+    pub fn data(&self) -> &ParamData<'a> {
+        self.param.data()
     }
 
     /// Returns the logical type, or `None` for a raw parameter.
-    pub fn param_type(&self) -> Option<StmtParamType> {
-        match &self.kind {
-            StmtParamKind::Typed(ty) => Some(*ty),
-            StmtParamKind::Raw { .. } => None,
-        }
+    pub fn param_type(&self) -> Option<ParamType> {
+        self.param.param_type()
     }
 
     pub fn long_data_policy(&self) -> LongDataMode {
@@ -435,10 +260,6 @@ impl<'a> StmtParam<'a> {
     }
 
     /// Converts the parameter into a [`Value`].
-    ///
-    /// Typed parameters are converted directly. Raw parameters (including the ones produced by
-    /// [`ComStmtExecute`] deserialization) are decoded from their wire bytes using the stored
-    /// column type; unsupported types and malformed bytes are reported as errors.
     ///
     /// A parameter whose value was sent with `COM_STMT_SEND_LONG_DATA`
     /// ([`LongDataMode::External`]) carries no value and yields an error.
@@ -450,245 +271,41 @@ impl<'a> StmtParam<'a> {
             ));
         }
 
-        match &self.data {
-            StmtParamData::Null => Ok(Value::NULL),
-            StmtParamData::Bytes(data) => match &self.kind {
-                StmtParamKind::Raw { column_type, flags } => {
-                    decode_raw_value(*column_type, *flags, data)
-                }
-                StmtParamKind::Typed(_) => Ok(Value::Bytes(data.to_vec())),
-            },
-            StmtParamData::Int(value) => Ok(Value::Int(*value)),
-            StmtParamData::UInt(value) => Ok(Value::UInt(*value)),
-            StmtParamData::Float(value) => Ok(Value::Float(*value)),
-            StmtParamData::Double(value) => Ok(Value::Double(*value)),
-            StmtParamData::Date { year, month, day } => {
-                Ok(Value::Date(*year, *month, *day, 0, 0, 0, 0))
-            }
-            StmtParamData::DateTime {
-                year,
-                month,
-                day,
-                hour,
-                minute,
-                second,
-                micros,
-            } => Ok(Value::Date(
-                *year, *month, *day, *hour, *minute, *second, *micros,
-            )),
-            StmtParamData::Time {
-                negative,
-                days,
-                hours,
-                minutes,
-                seconds,
-                micros,
-            } => Ok(Value::Time(
-                *negative, *days, *hours, *minutes, *seconds, *micros,
-            )),
-        }
+        self.param.value()
     }
 
-    fn is_raw(&self) -> bool {
-        matches!(&self.kind, StmtParamKind::Raw { .. })
+    pub(crate) fn is_raw(&self) -> bool {
+        self.param.is_raw()
     }
 
-    fn wire_type(&self, flavor: ServerFlavor) -> (ColumnType, StmtExecuteParamFlags) {
-        match &self.kind {
-            StmtParamKind::Typed(ty) => ty.wire_type(flavor),
-            StmtParamKind::Raw { column_type, flags } => (*column_type, *flags),
-        }
+    pub(crate) fn wire_type(&self, flavor: ServerFlavor) -> (ColumnType, StmtExecuteParamFlags) {
+        self.param.wire_type(flavor)
     }
 
-    fn inline_len(&self, column_type: ColumnType) -> usize {
-        match &self.kind {
-            StmtParamKind::Raw { .. } => match &self.data {
-                StmtParamData::Bytes(data) => data.len(),
-                _ => 0,
-            },
-            StmtParamKind::Typed(_) => self.data.encoded_len(column_type),
-        }
+    pub(crate) fn inline_len(&self, column_type: ColumnType) -> usize {
+        self.param.inline_len(column_type)
     }
 
-    fn validate(&self, index: usize) -> Result<(), StmtExecuteError> {
-        let invalid = |field| StmtExecuteError::InvalidParam { index, field };
-
-        match &self.data {
-            StmtParamData::Date { month, day, .. } => {
-                validate_date(*month, *day).map_err(invalid)?;
-            }
-            StmtParamData::DateTime {
-                month,
-                day,
-                hour,
-                minute,
-                second,
-                micros,
-                ..
-            } => {
-                validate_date(*month, *day).map_err(invalid)?;
-                if *hour > 23 {
-                    return Err(invalid("hour"));
-                }
-                if *minute > 59 {
-                    return Err(invalid("minute"));
-                }
-                if *second > 59 {
-                    return Err(invalid("second"));
-                }
-                if *micros >= 1_000_000 {
-                    return Err(invalid("micros"));
-                }
-            }
-            StmtParamData::Time {
-                hours,
-                minutes,
-                seconds,
-                micros,
-                ..
-            } => {
-                if *hours > 23 {
-                    return Err(invalid("hours"));
-                }
-                if *minutes > 59 {
-                    return Err(invalid("minutes"));
-                }
-                if *seconds > 59 {
-                    return Err(invalid("seconds"));
-                }
-                if *micros >= 1_000_000 {
-                    return Err(invalid("micros"));
-                }
-            }
-            _ => {}
-        }
-
-        Ok(())
+    pub(crate) fn validate(&self, index: usize) -> Result<(), StmtExecuteError> {
+        self.param
+            .validate()
+            .map_err(|field| StmtExecuteError::InvalidParam { index, field })
     }
 
-    fn serialize_value(&self, column_type: ColumnType, buf: &mut Vec<u8>) {
-        match &self.data {
-            StmtParamData::Null => {}
-            StmtParamData::Bytes(data) if self.is_raw() => buf.put_slice(data),
-            StmtParamData::Bytes(data) => buf.put_lenenc_str(data),
-            StmtParamData::Int(value) => match int_width(column_type) {
-                Some(1) => buf.put_i8(*value as i8),
-                Some(2) => buf.put_i16_le(*value as i16),
-                Some(4) => buf.put_i32_le(*value as i32),
-                Some(8) => buf.put_i64_le(*value),
-                _ => debug_assert!(false, "invalid integer column type {column_type:?}"),
-            },
-            StmtParamData::UInt(value) => match int_width(column_type) {
-                Some(1) => buf.put_u8(*value as u8),
-                Some(2) => buf.put_u16_le(*value as u16),
-                Some(4) => buf.put_u32_le(*value as u32),
-                Some(8) => buf.put_u64_le(*value),
-                _ => debug_assert!(false, "invalid integer column type {column_type:?}"),
-            },
-            StmtParamData::Float(value) => {
-                if column_type == ColumnType::MYSQL_TYPE_DOUBLE {
-                    buf.put_f64_le(*value as f64);
-                } else {
-                    buf.put_f32_le(*value);
-                }
-            }
-            StmtParamData::Double(value) => buf.put_f64_le(*value),
-            StmtParamData::Date { year, month, day } => {
-                put_date(*year, *month, *day, buf);
-            }
-            StmtParamData::DateTime {
-                year,
-                month,
-                day,
-                hour,
-                minute,
-                second,
-                micros,
-            } => {
-                put_datetime(*year, *month, *day, *hour, *minute, *second, *micros, buf);
-            }
-            StmtParamData::Time {
-                negative,
-                days,
-                hours,
-                minutes,
-                seconds,
-                micros,
-            } => {
-                put_time(*negative, *days, *hours, *minutes, *seconds, *micros, buf);
-            }
-        }
+    pub(crate) fn serialize_value(&self, column_type: ColumnType, buf: &mut Vec<u8>) {
+        self.param.serialize_value(column_type, buf)
     }
 }
 
 impl<'a> From<&'a Value> for StmtParam<'a> {
     fn from(value: &'a Value) -> Self {
-        match value {
-            Value::NULL => Self::null(),
-            Value::Bytes(value) => Self::bytes(value.as_slice()),
-            Value::Int(value) => Self::int(*value),
-            Value::UInt(value) => Self::uint(*value),
-            Value::Float(value) => Self::float(*value),
-            Value::Double(value) => Self::double(*value),
-            Value::Date(year, month, day, hour, minute, second, micros) => {
-                Self::datetime(*year, *month, *day, *hour, *minute, *second, *micros)
-            }
-            Value::Time(negative, days, hours, minutes, seconds, micros) => {
-                Self::time(*negative, *days, *hours, *minutes, *seconds, *micros)
-            }
-        }
+        Self::new(Param::from(value))
     }
 }
 
 impl From<Value> for StmtParam<'static> {
     fn from(value: Value) -> Self {
-        match value {
-            Value::NULL => Self::null(),
-            Value::Bytes(value) => Self::bytes(value),
-            Value::Int(value) => Self::int(value),
-            Value::UInt(value) => Self::uint(value),
-            Value::Float(value) => Self::float(value),
-            Value::Double(value) => Self::double(value),
-            Value::Date(year, month, day, hour, minute, second, micros) => {
-                Self::datetime(year, month, day, hour, minute, second, micros)
-            }
-            Value::Time(negative, days, hours, minutes, seconds, micros) => {
-                Self::time(negative, days, hours, minutes, seconds, micros)
-            }
-        }
-    }
-}
-
-impl StmtParamType {
-    fn wire_type(self, flavor: ServerFlavor) -> (ColumnType, StmtExecuteParamFlags) {
-        use ColumnType::*;
-        use StmtExecuteParamFlags as Flags;
-
-        match self {
-            StmtParamType::Null => (MYSQL_TYPE_NULL, Flags::empty()),
-            StmtParamType::Tiny => (MYSQL_TYPE_TINY, Flags::empty()),
-            StmtParamType::Short => (MYSQL_TYPE_SHORT, Flags::empty()),
-            StmtParamType::Long => (MYSQL_TYPE_LONG, Flags::empty()),
-            StmtParamType::LongLong => (MYSQL_TYPE_LONGLONG, Flags::empty()),
-            StmtParamType::UTiny => (MYSQL_TYPE_TINY, Flags::UNSIGNED),
-            StmtParamType::UShort => (MYSQL_TYPE_SHORT, Flags::UNSIGNED),
-            StmtParamType::ULong => (MYSQL_TYPE_LONG, Flags::UNSIGNED),
-            StmtParamType::ULongLong => (MYSQL_TYPE_LONGLONG, Flags::UNSIGNED),
-            StmtParamType::Float => (MYSQL_TYPE_FLOAT, Flags::empty()),
-            StmtParamType::Double => (MYSQL_TYPE_DOUBLE, Flags::empty()),
-            StmtParamType::Decimal => (MYSQL_TYPE_NEWDECIMAL, Flags::empty()),
-            StmtParamType::Date => (MYSQL_TYPE_DATE, Flags::empty()),
-            StmtParamType::DateTime => (MYSQL_TYPE_DATETIME, Flags::empty()),
-            StmtParamType::Timestamp => (MYSQL_TYPE_TIMESTAMP, Flags::empty()),
-            StmtParamType::Time => (MYSQL_TYPE_TIME, Flags::empty()),
-            StmtParamType::VarString => (MYSQL_TYPE_VAR_STRING, Flags::empty()),
-            StmtParamType::String => (MYSQL_TYPE_STRING, Flags::empty()),
-            StmtParamType::Blob => (MYSQL_TYPE_BLOB, Flags::empty()),
-            StmtParamType::Json => match flavor {
-                ServerFlavor::MySql => (MYSQL_TYPE_JSON, Flags::empty()),
-                ServerFlavor::MariaDb => (MYSQL_TYPE_VAR_STRING, Flags::empty()),
-            },
-        }
+        Self::new(Param::from(value))
     }
 }
 
@@ -871,7 +488,7 @@ impl<'p, 'a> Iterator for LongDataIter<'p, 'a> {
             }
 
             let data = match param.data() {
-                StmtParamData::Bytes(data) => data.as_ref(),
+                ParamData::Bytes(data) => data.as_ref(),
                 _ => {
                     self.index += 1;
                     self.offset = 0;
@@ -1221,25 +838,18 @@ fn deserialize_params<'de>(
     for (index, &(column_type, flags)) in types.iter().enumerate() {
         let is_null = bitmap[index / 8] & (1 << (index % 8)) != 0;
 
-        let (data, mode) = if long_data[index] {
-            (
-                StmtParamData::Bytes(Cow::Borrowed(&[])),
-                LongDataMode::External,
-            )
+        let (param, mode) = if long_data[index] {
+            (Param::raw_empty(column_type, flags), LongDataMode::External)
         } else if is_null || column_type == ColumnType::MYSQL_TYPE_NULL {
-            (StmtParamData::Null, LongDataMode::Never)
+            (Param::raw_null(column_type, flags), LongDataMode::Never)
         } else {
             let value = eat_param_value(column_type, buf)?;
             inline_len += value.len();
-            (
-                StmtParamData::Bytes(Cow::Borrowed(value)),
-                LongDataMode::Never,
-            )
+            (Param::raw(column_type, flags, value), LongDataMode::Never)
         };
 
         params.push(StmtParam {
-            data,
-            kind: StmtParamKind::Raw { column_type, flags },
+            param,
             long_data: mode,
         });
     }
@@ -1267,7 +877,10 @@ fn trailing_params_bytes() -> io::Error {
 }
 
 /// Consumes one parameter value and returns its wire bytes.
-fn eat_param_value<'de>(column_type: ColumnType, buf: &mut ParseBuf<'de>) -> io::Result<&'de [u8]> {
+pub(crate) fn eat_param_value<'de>(
+    column_type: ColumnType,
+    buf: &mut ParseBuf<'de>,
+) -> io::Result<&'de [u8]> {
     let start = buf.0;
 
     let ok = match column_type {
@@ -1314,32 +927,6 @@ fn eat_param_value<'de>(column_type: ColumnType, buf: &mut ParseBuf<'de>) -> io:
 
     let consumed = start.len() - buf.0.len();
     Ok(&start[..consumed])
-}
-
-/// Decodes raw parameter wire bytes into a [`Value`].
-fn decode_raw_value(
-    column_type: ColumnType,
-    flags: StmtExecuteParamFlags,
-    data: &[u8],
-) -> io::Result<Value> {
-    let mut column_flags = ColumnFlags::empty();
-    column_flags.set(
-        ColumnFlags::UNSIGNED_FLAG,
-        flags.contains(StmtExecuteParamFlags::UNSIGNED),
-    );
-
-    let mut buf = ParseBuf(data);
-    let value =
-        ValueDeserializer::<BinValue>::deserialize((column_type, column_flags), &mut buf)?.0;
-
-    if !buf.is_empty() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "trailing bytes after the parameter value",
-        ));
-    }
-
-    Ok(value)
 }
 
 /// Builder for [`StmtExecuteRequest`].
@@ -1392,7 +979,15 @@ impl StmtExecuteRequestBuilder {
     where
         P: IntoIterator<Item = StmtParam<'a>>,
     {
-        let params = params.into_iter().collect::<Vec<_>>();
+        self.build_vec(params.into_iter().collect(), max_allowed_packet)
+    }
+
+    /// Non-generic part of [`StmtExecuteRequestBuilder::build`].
+    fn build_vec<'a>(
+        self,
+        params: Vec<StmtParam<'a>>,
+        max_allowed_packet: usize,
+    ) -> Result<StmtExecuteRequest<'a>, StmtExecuteError> {
         let len = params.len();
 
         if len > u16::MAX as usize {
@@ -1428,19 +1023,19 @@ impl StmtExecuteRequestBuilder {
                     if param.is_raw() {
                         return Err(StmtExecuteError::RawWithLongData { index });
                     }
-                    if param.data().is_null() || param.param_type() == Some(StmtParamType::Null) {
+                    if param.data().is_null() || param.param_type() == Some(ParamType::Null) {
                         return Err(StmtExecuteError::NullWithLongData { index });
                     }
                     if !supports_long_data(wire_type.0) {
                         return Err(StmtExecuteError::LongDataNotSupported {
                             index,
-                            ty: param.param_type().unwrap_or(StmtParamType::Null),
+                            ty: param.param_type().unwrap_or(ParamType::Null),
                         });
                     }
                     // `External` is a marker: the value was sent by the user, so a carried value
                     // would be silently dropped by both the inline section and the chunk iterator.
                     if param.long_data_policy() == LongDataMode::External
-                        && !matches!(param.data(), StmtParamData::Bytes(data) if data.is_empty())
+                        && !matches!(param.data(), ParamData::Bytes(data) if data.is_empty())
                     {
                         return Err(StmtExecuteError::ExternalWithData { index });
                     }
@@ -1560,367 +1155,7 @@ impl<'de> MyDeserialize<'de> for ComStmtReset {
     }
 }
 
-impl StmtParamData<'_> {
-    fn is_null(&self) -> bool {
-        matches!(self, StmtParamData::Null)
-    }
-
-    fn encoded_len(&self, column_type: ColumnType) -> usize {
-        match self {
-            StmtParamData::Null => 0,
-            StmtParamData::Bytes(data) => lenenc_str_len(data) as usize,
-            StmtParamData::Int(_) | StmtParamData::UInt(_) => {
-                int_width(column_type).unwrap_or_default()
-            }
-            StmtParamData::Float(_) => {
-                if column_type == ColumnType::MYSQL_TYPE_DOUBLE {
-                    8
-                } else {
-                    4
-                }
-            }
-            StmtParamData::Double(_) => 8,
-            StmtParamData::Date { year, month, day } => {
-                if *year == 0 && *month == 0 && *day == 0 {
-                    1
-                } else {
-                    5
-                }
-            }
-            StmtParamData::DateTime {
-                year,
-                month,
-                day,
-                hour,
-                minute,
-                second,
-                micros,
-            } => match datetime_form(*year, *month, *day, *hour, *minute, *second, *micros) {
-                0 => 1,
-                4 => 5,
-                7 => 8,
-                _ => 12,
-            },
-            StmtParamData::Time {
-                days,
-                hours,
-                minutes,
-                seconds,
-                micros,
-                ..
-            } => match time_form(*days, *hours, *minutes, *seconds, *micros) {
-                0 => 1,
-                8 => 9,
-                _ => 13,
-            },
-        }
-    }
-}
-
-fn convert_data<'a>(
-    data: StmtParamData<'a>,
-    current: StmtParamType,
-    ty: StmtParamType,
-) -> Result<StmtParamData<'a>, StmtParamError> {
-    use StmtParamData::*;
-    use StmtParamType as T;
-
-    let kind = data.kind_name();
-    let incompatible = || StmtParamError::IncompatibleType { ty, kind };
-
-    match data {
-        Null => match ty {
-            // Keep `null_as(ty)` idempotent.
-            _ if ty == current || ty == T::Null => Ok(Null),
-            _ => Err(incompatible()),
-        },
-        Bytes(value) => match ty {
-            T::VarString | T::String | T::Blob | T::Json | T::Decimal => Ok(Bytes(value)),
-            _ => Err(incompatible()),
-        },
-        Int(value) => match ty {
-            T::Tiny => {
-                check_range(value, i8::MIN as i64, i8::MAX as i64, ty)?;
-                Ok(Int(value))
-            }
-            T::Short => {
-                check_range(value, i16::MIN as i64, i16::MAX as i64, ty)?;
-                Ok(Int(value))
-            }
-            T::Long => {
-                check_range(value, i32::MIN as i64, i32::MAX as i64, ty)?;
-                Ok(Int(value))
-            }
-            T::LongLong => Ok(Int(value)),
-            T::UTiny => {
-                check_range(value, 0, u8::MAX as i64, ty)?;
-                Ok(UInt(value as u64))
-            }
-            T::UShort => {
-                check_range(value, 0, u16::MAX as i64, ty)?;
-                Ok(UInt(value as u64))
-            }
-            T::ULong => {
-                check_range(value, 0, u32::MAX as i64, ty)?;
-                Ok(UInt(value as u64))
-            }
-            T::ULongLong => {
-                check_range(value, 0, i64::MAX, ty)?;
-                Ok(UInt(value as u64))
-            }
-            _ => Err(incompatible()),
-        },
-        UInt(value) => match ty {
-            T::UTiny => {
-                check_range(value, 0, u8::MAX as u64, ty)?;
-                Ok(UInt(value))
-            }
-            T::UShort => {
-                check_range(value, 0, u16::MAX as u64, ty)?;
-                Ok(UInt(value))
-            }
-            T::ULong => {
-                check_range(value, 0, u32::MAX as u64, ty)?;
-                Ok(UInt(value))
-            }
-            T::ULongLong => Ok(UInt(value)),
-            _ => Err(incompatible()),
-        },
-        Float(value) => match ty {
-            T::Float => Ok(Float(value)),
-            T::Double => Ok(Double(value as f64)),
-            _ => Err(incompatible()),
-        },
-        Double(value) => match ty {
-            T::Double => Ok(Double(value)),
-            _ => Err(incompatible()),
-        },
-        Date { year, month, day } => match ty {
-            T::Date => Ok(Date { year, month, day }),
-            T::DateTime | T::Timestamp => Ok(DateTime {
-                year,
-                month,
-                day,
-                hour: 0,
-                minute: 0,
-                second: 0,
-                micros: 0,
-            }),
-            _ => Err(incompatible()),
-        },
-        DateTime {
-            year,
-            month,
-            day,
-            hour,
-            minute,
-            second,
-            micros,
-        } => match ty {
-            T::DateTime | T::Timestamp => Ok(DateTime {
-                year,
-                month,
-                day,
-                hour,
-                minute,
-                second,
-                micros,
-            }),
-            T::Date if hour == 0 && minute == 0 && second == 0 && micros == 0 => {
-                Ok(Date { year, month, day })
-            }
-            _ => Err(incompatible()),
-        },
-        Time {
-            negative,
-            days,
-            hours,
-            minutes,
-            seconds,
-            micros,
-        } => match ty {
-            T::Time => Ok(Time {
-                negative,
-                days,
-                hours,
-                minutes,
-                seconds,
-                micros,
-            }),
-            _ => Err(incompatible()),
-        },
-    }
-}
-
-impl StmtParamData<'_> {
-    fn kind_name(&self) -> &'static str {
-        match self {
-            StmtParamData::Null => "null",
-            StmtParamData::Bytes(_) => "bytes",
-            StmtParamData::Int(_) => "int",
-            StmtParamData::UInt(_) => "uint",
-            StmtParamData::Float(_) => "float",
-            StmtParamData::Double(_) => "double",
-            StmtParamData::Date { .. } => "date",
-            StmtParamData::DateTime { .. } => "datetime",
-            StmtParamData::Time { .. } => "time",
-        }
-    }
-}
-
-fn check_range<T>(value: T, min: T, max: T, ty: StmtParamType) -> Result<(), StmtParamError>
-where
-    T: PartialOrd,
-{
-    if value < min || value > max {
-        Err(StmtParamError::OutOfRange { ty })
-    } else {
-        Ok(())
-    }
-}
-
-fn validate_date(month: u8, day: u8) -> Result<(), &'static str> {
-    if month > 12 {
-        return Err("month");
-    }
-    if day > 31 {
-        return Err("day");
-    }
-    if month == 0 && day != 0 {
-        return Err("day");
-    }
-    Ok(())
-}
-
-fn int_width(column_type: ColumnType) -> Option<usize> {
-    use ColumnType::*;
-
-    match column_type {
-        MYSQL_TYPE_TINY => Some(1),
-        MYSQL_TYPE_SHORT => Some(2),
-        MYSQL_TYPE_LONG => Some(4),
-        MYSQL_TYPE_LONGLONG => Some(8),
-        _ => None,
-    }
-}
-
 fn supports_long_data(column_type: ColumnType) -> bool {
     (ColumnType::MYSQL_TYPE_TINY_BLOB as u8..=ColumnType::MYSQL_TYPE_STRING as u8)
         .contains(&(column_type as u8))
-}
-
-fn datetime_form(
-    year: u16,
-    month: u8,
-    day: u8,
-    hour: u8,
-    minute: u8,
-    second: u8,
-    micros: u32,
-) -> u8 {
-    if year == 0 && month == 0 && day == 0 && hour == 0 && minute == 0 && second == 0 && micros == 0
-    {
-        0
-    } else if hour == 0 && minute == 0 && second == 0 && micros == 0 {
-        4
-    } else if micros == 0 {
-        7
-    } else {
-        11
-    }
-}
-
-fn time_form(days: u32, hours: u8, minutes: u8, seconds: u8, micros: u32) -> u8 {
-    if days == 0 && hours == 0 && minutes == 0 && seconds == 0 && micros == 0 {
-        0
-    } else if micros == 0 {
-        8
-    } else {
-        12
-    }
-}
-
-fn put_date(year: u16, month: u8, day: u8, buf: &mut Vec<u8>) {
-    if year == 0 && month == 0 && day == 0 {
-        buf.put_u8(0);
-    } else {
-        buf.put_u8(4);
-        buf.put_u16_le(year);
-        buf.put_u8(month);
-        buf.put_u8(day);
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn put_datetime(
-    year: u16,
-    month: u8,
-    day: u8,
-    hour: u8,
-    minute: u8,
-    second: u8,
-    micros: u32,
-    buf: &mut Vec<u8>,
-) {
-    let form = datetime_form(year, month, day, hour, minute, second, micros);
-    buf.put_u8(form);
-
-    match form {
-        0 => {}
-        4 => {
-            buf.put_u16_le(year);
-            buf.put_u8(month);
-            buf.put_u8(day);
-        }
-        7 => {
-            buf.put_u16_le(year);
-            buf.put_u8(month);
-            buf.put_u8(day);
-            buf.put_u8(hour);
-            buf.put_u8(minute);
-            buf.put_u8(second);
-        }
-        _ => {
-            buf.put_u16_le(year);
-            buf.put_u8(month);
-            buf.put_u8(day);
-            buf.put_u8(hour);
-            buf.put_u8(minute);
-            buf.put_u8(second);
-            buf.put_u32_le(micros);
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn put_time(
-    negative: bool,
-    days: u32,
-    hours: u8,
-    minutes: u8,
-    seconds: u8,
-    micros: u32,
-    buf: &mut Vec<u8>,
-) {
-    let form = time_form(days, hours, minutes, seconds, micros);
-    buf.put_u8(form);
-
-    match form {
-        0 => {}
-        8 => {
-            buf.put_u8(u8::from(negative));
-            buf.put_u32_le(days);
-            buf.put_u8(hours);
-            buf.put_u8(minutes);
-            buf.put_u8(seconds);
-        }
-        _ => {
-            buf.put_u8(u8::from(negative));
-            buf.put_u32_le(days);
-            buf.put_u8(hours);
-            buf.put_u8(minutes);
-            buf.put_u8(seconds);
-            buf.put_u32_le(micros);
-        }
-    }
 }

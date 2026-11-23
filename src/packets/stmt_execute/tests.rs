@@ -63,7 +63,7 @@ fn assert_typed(
     expected_value: &[u8],
 ) {
     let bitmap = u8::from(
-        param.data() == &StmtParamData::Null && param.long_data_policy() != LongDataMode::External,
+        param.data() == &ParamData::Null && param.long_data_policy() != LongDataMode::External,
     );
     let request = build([param], 1024);
     assert_eq!(request.params().types(), &[(expected_type, expected_flags)]);
@@ -228,10 +228,7 @@ fn maps_json_according_to_server_flavor() {
 
 #[test]
 fn as_type_checks_compatibility_and_range() {
-    let request = build(
-        [StmtParam::int(42).as_type(StmtParamType::Long).unwrap()],
-        1024,
-    );
+    let request = build([StmtParam::int(42).as_type(ParamType::Long).unwrap()], 1024);
     assert_eq!(
         params_section(&request),
         vec![0x00, 0x01, 0x03, 0x00, 42, 0, 0, 0]
@@ -239,67 +236,61 @@ fn as_type_checks_compatibility_and_range() {
 
     assert_eq!(
         StmtParam::int(1 << 40)
-            .as_type(StmtParamType::Long)
+            .as_type(ParamType::Long)
             .unwrap_err(),
-        StmtParamError::OutOfRange {
-            ty: StmtParamType::Long
+        ParamError::OutOfRange {
+            ty: ParamType::Long
         }
     );
     assert_eq!(
-        StmtParam::int(-1)
-            .as_type(StmtParamType::UTiny)
-            .unwrap_err(),
-        StmtParamError::OutOfRange {
-            ty: StmtParamType::UTiny
+        StmtParam::int(-1).as_type(ParamType::UTiny).unwrap_err(),
+        ParamError::OutOfRange {
+            ty: ParamType::UTiny
         }
     );
     assert_eq!(
-        StmtParam::uint(256)
-            .as_type(StmtParamType::UTiny)
-            .unwrap_err(),
-        StmtParamError::OutOfRange {
-            ty: StmtParamType::UTiny
+        StmtParam::uint(256).as_type(ParamType::UTiny).unwrap_err(),
+        ParamError::OutOfRange {
+            ty: ParamType::UTiny
         }
     );
     assert_eq!(
         StmtParam::bytes(text("x"))
-            .as_type(StmtParamType::Long)
+            .as_type(ParamType::Long)
             .unwrap_err(),
-        StmtParamError::IncompatibleType {
-            ty: StmtParamType::Long,
+        ParamError::IncompatibleType {
+            ty: ParamType::Long,
             kind: "bytes"
         }
     );
     assert_eq!(
         StmtParam::double(1.0)
-            .as_type(StmtParamType::Float)
+            .as_type(ParamType::Float)
             .unwrap_err(),
-        StmtParamError::IncompatibleType {
-            ty: StmtParamType::Float,
+        ParamError::IncompatibleType {
+            ty: ParamType::Float,
             kind: "double"
         }
     );
     assert_eq!(
         StmtParam::datetime(2026, 11, 8, 12, 0, 0, 0)
-            .as_type(StmtParamType::Date)
+            .as_type(ParamType::Date)
             .unwrap_err(),
-        StmtParamError::IncompatibleType {
-            ty: StmtParamType::Date,
+        ParamError::IncompatibleType {
+            ty: ParamType::Date,
             kind: "datetime"
         }
     );
     // `null_as` is already typed, so `as_type` must keep it idempotent.
     assert!(
-        StmtParam::null_as(StmtParamType::VarString)
-            .as_type(StmtParamType::VarString)
+        StmtParam::null_as(ParamType::VarString)
+            .as_type(ParamType::VarString)
             .is_ok()
     );
     assert_eq!(
-        StmtParam::null()
-            .as_type(StmtParamType::VarString)
-            .unwrap_err(),
-        StmtParamError::IncompatibleType {
-            ty: StmtParamType::VarString,
+        StmtParam::null().as_type(ParamType::VarString).unwrap_err(),
+        ParamError::IncompatibleType {
+            ty: ParamType::VarString,
             kind: "null"
         }
     );
@@ -309,10 +300,10 @@ fn as_type_checks_compatibility_and_range() {
             StmtExecuteParamFlags::empty(),
             &[1, 0, 0, 0][..]
         )
-        .as_type(StmtParamType::Long)
+        .as_type(ParamType::Long)
         .unwrap_err(),
-        StmtParamError::IncompatibleType {
-            ty: StmtParamType::Long,
+        ParamError::IncompatibleType {
+            ty: ParamType::Long,
             kind: "raw"
         }
     );
@@ -323,15 +314,13 @@ fn as_type_converts_data_between_compatible_types() {
     let request = build(
         [
             StmtParam::date(2026, 11, 8)
-                .as_type(StmtParamType::DateTime)
+                .as_type(ParamType::DateTime)
                 .unwrap(),
             StmtParam::datetime(2026, 11, 8, 0, 0, 0, 0)
-                .as_type(StmtParamType::Date)
+                .as_type(ParamType::Date)
                 .unwrap(),
-            StmtParam::float(1.5)
-                .as_type(StmtParamType::Double)
-                .unwrap(),
-            StmtParam::int(1).as_type(StmtParamType::UTiny).unwrap(),
+            StmtParam::float(1.5).as_type(ParamType::Double).unwrap(),
+            StmtParam::int(1).as_type(ParamType::UTiny).unwrap(),
         ],
         1024,
     );
@@ -443,7 +432,7 @@ fn null_bitmap_layout() {
 
 #[test]
 fn null_as_keeps_explicit_type() {
-    let request = build([StmtParam::null_as(StmtParamType::VarString)], 1024);
+    let request = build([StmtParam::null_as(ParamType::VarString)], 1024);
     assert!(request.params().is_null(0));
     assert_eq!(
         request.params().types(),
@@ -576,7 +565,7 @@ fn long_data_chunks_respect_packet_budget() {
 fn external_long_data_is_excluded_and_reported() {
     let request = build(
         [
-            StmtParam::external_long_data(StmtParamType::Blob),
+            StmtParam::external_long_data(ParamType::Blob),
             StmtParam::int(42),
         ],
         1024,
@@ -622,7 +611,7 @@ fn external_long_data_rejects_carried_value() {
         StmtExecuteError::ExternalWithData { index: 0 }
     );
 
-    let request = build([StmtParam::external_long_data(StmtParamType::Blob)], 1024);
+    let request = build([StmtParam::external_long_data(ParamType::Blob)], 1024);
     assert!(request.params().is_external_long_data(0));
 
     let request = build(
@@ -687,8 +676,8 @@ fn serialized_len_matches_serialization() {
     let request = build(
         [
             StmtParam::blob(vec![9; 32]).long_data(LongDataMode::Always),
-            StmtParam::external_long_data(StmtParamType::Blob),
-            StmtParam::null_as(StmtParamType::VarString),
+            StmtParam::external_long_data(ParamType::Blob),
+            StmtParam::null_as(ParamType::VarString),
         ],
         1024,
     );
@@ -738,7 +727,7 @@ fn long_data_is_rejected_for_incompatible_params() {
             .unwrap_err(),
         StmtExecuteError::LongDataNotSupported {
             index: 0,
-            ty: StmtParamType::LongLong
+            ty: ParamType::LongLong
         }
     );
     assert_eq!(
@@ -749,7 +738,7 @@ fn long_data_is_rejected_for_incompatible_params() {
     );
     assert_eq!(
         StmtExecuteRequestBuilder::new()
-            .build([StmtParam::external_long_data(StmtParamType::Null)], 1024)
+            .build([StmtParam::external_long_data(ParamType::Null)], 1024)
             .unwrap_err(),
         StmtExecuteError::NullWithLongData { index: 0 }
     );
@@ -780,7 +769,7 @@ fn json_long_data_depends_on_server_flavor() {
             .unwrap_err(),
         StmtExecuteError::LongDataNotSupported {
             index: 0,
-            ty: StmtParamType::Json
+            ty: ParamType::Json
         }
     );
 
@@ -878,10 +867,10 @@ fn null_and_value_types_do_not_reuse() {
         Err(StmtExecuteMetadataError::TypeMismatch { index: 0, .. })
     ));
 
-    let mut request = build([StmtParam::null_as(StmtParamType::VarString)], 1024);
+    let mut request = build([StmtParam::null_as(ParamType::VarString)], 1024);
     request.reuse_types(&metadata).unwrap_err();
 
-    let request = build([StmtParam::null_as(StmtParamType::VarString)], 1024);
+    let request = build([StmtParam::null_as(ParamType::VarString)], 1024);
     let metadata = request.metadata();
     let mut next = build([StmtParam::bytes(text("x"))], 1024);
     next.reuse_types(&metadata).unwrap();
@@ -1173,10 +1162,8 @@ fn deserializes_com_stmt_execute() {
             StmtParam::null(),
             StmtParam::bytes(text("abc")),
             StmtParam::int(42),
-            StmtParam::int(7).as_type(StmtParamType::Tiny).unwrap(),
-            StmtParam::uint(9)
-                .as_type(StmtParamType::ULongLong)
-                .unwrap(),
+            StmtParam::int(7).as_type(ParamType::Tiny).unwrap(),
+            StmtParam::uint(9).as_type(ParamType::ULongLong).unwrap(),
             StmtParam::double(2.5),
             StmtParam::datetime(2026, 11, 8, 12, 30, 0, 123_456),
             StmtParam::time(true, 1, 2, 3, 4, 5),
@@ -1340,7 +1327,7 @@ fn values_of_raw_and_long_data_params() {
         Value::Int(42)
     );
 
-    let request = build([StmtParam::external_long_data(StmtParamType::Blob)], 1024);
+    let request = build([StmtParam::external_long_data(ParamType::Blob)], 1024);
     assert!(request.params().values().is_err());
 
     let unsupported = StmtParam::raw(

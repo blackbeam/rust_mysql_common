@@ -101,14 +101,20 @@ macro_rules! define_const_bytes {
 }
 
 pub mod binlog_request;
+pub mod bulk_execute;
 pub mod caching_sha2_password;
 pub mod session_state_change;
 mod stmt_execute;
 
+pub use self::bulk_execute::{
+    BulkExecuteError, BulkExecuteRequest, BulkExecuteRequestBuilder, BulkParam, ComStmtBulkExecute,
+    ComStmtBulkExecuteCtx,
+};
+
 pub use self::stmt_execute::{
-    ComStmtExecute, ComStmtExecuteCtx, ComStmtReset, LongDataMode, ParamsMetadata, ServerFlavor,
+    ComStmtExecute, ComStmtExecuteCtx, ComStmtReset, LongDataMode, ParamsMetadata,
     StmtExecuteError, StmtExecuteMetadataError, StmtExecuteParams, StmtExecuteRequest,
-    StmtExecuteRequestBuilder, StmtParam, StmtParamData, StmtParamError, StmtParamType,
+    StmtExecuteRequestBuilder, StmtParam,
 };
 
 define_const_bytes!(
@@ -2851,6 +2857,7 @@ impl MySerialize for ComStmtClose {
 /// COM_STMT_BULK_EXECUTE command. This command is MariaDB only and may not be used for queries w/out
 /// parameters and with empty parameter sets.
 #[derive(Debug, Clone, PartialEq)]
+#[deprecated(since = "0.38.3")]
 pub struct ComStmtBulkExecuteRequestBuilder<'a> {
     stmt_id: u32,
     with_types: bool,
@@ -3079,6 +3086,7 @@ define_header!(
 );
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[deprecated(since = "0.38.3")]
 pub struct StmtBulkExecuteParamType {
     r#type: Const<ColumnType, u8>,
     flags: Const<StmtExecuteParamFlags, u8>,
@@ -3154,6 +3162,7 @@ impl MySerialize for StmtBulkExecuteParamType {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+#[deprecated(since = "0.38.3")]
 pub struct StmtBulkExecuteParamValues {
     values: Vec<StmtBulkExecuteParamValue>,
 }
@@ -3196,6 +3205,7 @@ impl MySerialize for StmtBulkExecuteParamValues {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+#[deprecated(since = "0.38.3")]
 pub struct StmtBulkExecuteParamValue {
     indicator: Const<MariadbBulkIndicator, u8>,
     value: Value,
