@@ -11,10 +11,14 @@ use std::{borrow::Cow, cmp::Reverse, io};
 use bytes::BufMut;
 
 use crate::{
-    constants::{ColumnType, Command, CursorType, MAX_PAYLOAD_LEN, StmtExecuteParamFlags},
+    constants::{ColumnType, Command, CursorType, MAX_PAYLOAD_LEN, WireType},
     io::ParseBuf,
     misc::{
-        raw::{Const, RawInt, int::LeU32},
+        raw::{
+            Const, RawInt,
+            int::LeU32,
+            seq::{Seq, Unknown},
+        },
         unexpected_buf_eof,
     },
     packets::ComStmtSendLongData,
@@ -88,8 +92,8 @@ pub enum StmtExecuteMetadataError {
     #[error("parameter {index} type mismatch")]
     TypeMismatch {
         index: usize,
-        expected: (ColumnType, StmtExecuteParamFlags),
-        actual: (ColumnType, StmtExecuteParamFlags),
+        expected: WireType,
+        actual: WireType,
     },
 }
 
@@ -221,15 +225,11 @@ impl<'a> StmtParam<'a> {
 
     /// Escape hatch: the bytes are written to the values section as is.
     ///
-    /// `value` must already be encoded exactly as the server expects for `column_type`,
+    /// `value` must already be encoded exactly as the server expects for `wire_type`,
     /// including the length prefix for strings and temporal types. Long data is not supported
     /// for raw parameters: a chunk boundary would be ambiguous.
-    pub fn raw(
-        column_type: ColumnType,
-        flags: StmtExecuteParamFlags,
-        value: impl Into<Cow<'a, [u8]>>,
-    ) -> Self {
-        Self::new(Param::raw(column_type, flags, value))
+    pub fn raw(wire_type: WireType, value: impl Into<Cow<'a, [u8]>>) -> Self {
+        Self::new(Param::raw(wire_type, value))
     }
 
     /// Changes the logical type, checking compatibility and the value range.
@@ -278,7 +278,7 @@ impl<'a> StmtParam<'a> {
         self.param.is_raw()
     }
 
-    pub(crate) fn wire_type(&self, flavor: ServerFlavor) -> (ColumnType, StmtExecuteParamFlags) {
+    pub(crate) fn wire_type(&self, flavor: ServerFlavor) -> WireType {
         self.param.wire_type(flavor)
     }
 
@@ -316,7 +316,7 @@ impl From<Value> for StmtParam<'static> {
 #[derive(Debug, Clone, PartialEq)]
 pub struct StmtExecuteParams<'a> {
     bitmap: Vec<u8>,
-    types: Vec<(ColumnType, StmtExecuteParamFlags)>,
+    types: Vec<WireType>,
     params: Vec<StmtParam<'a>>,
     long_data: Vec<bool>,
     new_params_bound: bool,
@@ -387,12 +387,13 @@ impl<'a> StmtExecuteParams<'a> {
         len
     }
 
-    pub fn column_type(&self, index: usize) -> Option<(ColumnType, StmtExecuteParamFlags)> {
+    /// Wire type of the parameter at `index`, or `None` if it is out of bounds.
+    pub fn wire_type(&self, index: usize) -> Option<WireType> {
         self.types.get(index).copied()
     }
 
     /// Wire types of the parameters.
-    pub fn types(&self) -> &[(ColumnType, StmtExecuteParamFlags)] {
+    pub fn types(&self) -> &[WireType] {
         &self.types
     }
 
@@ -414,7 +415,7 @@ impl<'a> StmtExecuteParams<'a> {
     /// Returns an error if types mismatch.
     pub(crate) fn reuse_types(
         &mut self,
-        types: &[(ColumnType, StmtExecuteParamFlags)],
+        types: &[WireType],
     ) -> Result<(), StmtExecuteMetadataError> {
         if self.types.len() != types.len() {
             return Err(StmtExecuteMetadataError::ParamCountMismatch {
@@ -537,17 +538,14 @@ impl MySerialize for StmtExecuteParams<'_> {
         buf.put_u8(u8::from(self.new_params_bound));
 
         if self.new_params_bound {
-            for (column_type, flags) in &self.types {
-                buf.put_u8(*column_type as u8);
-                buf.put_u8(flags.bits());
-            }
+            Seq::<WireType, Unknown>::new(self.types.as_slice()).serialize(buf);
         }
 
         for (index, param) in self.params.iter().enumerate() {
             if self.is_null(index) || self.long_data[index] {
                 continue;
             }
-            param.serialize_value(self.types[index].0, buf);
+            param.serialize_value(self.types[index].column_type(), buf);
         }
     }
 }
@@ -559,12 +557,12 @@ impl MySerialize for StmtExecuteParams<'_> {
 /// types.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParamsMetadata {
-    types: Vec<(ColumnType, StmtExecuteParamFlags)>,
+    types: Vec<WireType>,
 }
 
 impl ParamsMetadata {
     /// Wire types and flags captured from a request.
-    pub fn types(&self) -> &[(ColumnType, StmtExecuteParamFlags)] {
+    pub fn types(&self) -> &[WireType] {
         &self.types
     }
 
@@ -724,7 +722,7 @@ pub struct ComStmtExecuteCtx<'a> {
     /// Number of parameters of the executed statement.
     pub num_params: u16,
     /// Parameter types for `NEW_PARAMS_BOUND = 0`; ignored when the packet carries types.
-    pub types: Option<&'a [(ColumnType, StmtExecuteParamFlags)]>,
+    pub types: Option<&'a [WireType]>,
     /// Parameters whose values were sent with `COM_STMT_SEND_LONG_DATA`.
     pub long_data: &'a [u16],
 }
@@ -796,19 +794,9 @@ fn deserialize_params<'de>(
     let new_params_bound = buf.checked_eat_u8().ok_or_else(unexpected_buf_eof)? != 0;
 
     let types = if new_params_bound {
-        let mut types_buf = buf
-            .checked_eat_buf(num_params * 2)
-            .ok_or_else(unexpected_buf_eof)?;
-        let mut types = Vec::with_capacity(num_params);
-
-        for _ in 0..num_params {
-            let column_type = ColumnType::try_from(types_buf.eat_u8())
-                .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
-            let flags = StmtExecuteParamFlags::from_bits_retain(types_buf.eat_u8());
-            types.push((column_type, flags));
-        }
-
-        types
+        buf.parse::<Seq<WireType, Unknown>>(num_params)?
+            .0
+            .into_owned()
     } else {
         let types = ctx.types.ok_or_else(|| {
             io::Error::new(
@@ -835,17 +823,17 @@ fn deserialize_params<'de>(
     let mut params = Vec::with_capacity(num_params);
     let mut inline_len = 0;
 
-    for (index, &(column_type, flags)) in types.iter().enumerate() {
+    for (index, &wire_type) in types.iter().enumerate() {
         let is_null = bitmap[index / 8] & (1 << (index % 8)) != 0;
 
         let (param, mode) = if long_data[index] {
-            (Param::raw_empty(column_type, flags), LongDataMode::External)
-        } else if is_null || column_type == ColumnType::MYSQL_TYPE_NULL {
-            (Param::raw_null(column_type, flags), LongDataMode::Never)
+            (Param::raw_empty(wire_type), LongDataMode::External)
+        } else if is_null || wire_type.column_type() == ColumnType::MYSQL_TYPE_NULL {
+            (Param::raw_null(wire_type), LongDataMode::Never)
         } else {
-            let value = eat_param_value(column_type, buf)?;
+            let value = eat_param_value(wire_type.column_type(), buf)?;
             inline_len += value.len();
-            (Param::raw(column_type, flags, value), LongDataMode::Never)
+            (Param::raw(wire_type, value), LongDataMode::Never)
         };
 
         params.push(StmtParam {
@@ -1026,7 +1014,7 @@ impl StmtExecuteRequestBuilder {
                     if param.data().is_null() || param.param_type() == Some(ParamType::Null) {
                         return Err(StmtExecuteError::NullWithLongData { index });
                     }
-                    if !supports_long_data(wire_type.0) {
+                    if !supports_long_data(wire_type.column_type()) {
                         return Err(StmtExecuteError::LongDataNotSupported {
                             index,
                             ty: param.param_type().unwrap_or(ParamType::Null),
@@ -1045,7 +1033,7 @@ impl StmtExecuteRequestBuilder {
             }
 
             if !long_data[index] && !param.data().is_null() {
-                inline_lens[index] = param.inline_len(wire_type.0);
+                inline_lens[index] = param.inline_len(wire_type.column_type());
             }
         }
 
@@ -1059,7 +1047,7 @@ impl StmtExecuteRequestBuilder {
                         && !params[index].data().is_null()
                         && !params[index].is_raw()
                         && params[index].long_data_policy() == LongDataMode::Auto
-                        && supports_long_data(types[index].0)
+                        && supports_long_data(types[index].column_type())
                 })
                 .collect::<Vec<_>>();
 

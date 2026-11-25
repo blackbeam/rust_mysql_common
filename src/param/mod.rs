@@ -11,7 +11,7 @@ use std::{borrow::Cow, io};
 use bytes::BufMut;
 
 use crate::{
-    constants::{ColumnFlags, ColumnType, StmtExecuteParamFlags},
+    constants::{ColumnFlags, ColumnType, StmtExecuteParamFlags, WireType},
     io::{BufMutExt, ParseBuf},
     misc::lenenc_str_len,
     proto::MyDeserialize,
@@ -81,12 +81,8 @@ pub enum ParamType {
 pub enum ParamKind {
     /// Logical type; the wire type depends on [`ServerFlavor`].
     Typed(ParamType),
-    /// Escape hatch: the value (if any) is already in the wire format expected for
-    /// `column_type`.
-    Raw {
-        column_type: ColumnType,
-        flags: StmtExecuteParamFlags,
-    },
+    /// Escape hatch: the value (if any) is already in the wire format of the given type.
+    Raw(WireType),
 }
 
 impl From<ParamType> for ParamKind {
@@ -96,10 +92,10 @@ impl From<ParamType> for ParamKind {
 }
 
 impl ParamKind {
-    pub(crate) fn wire_type(&self, flavor: ServerFlavor) -> (ColumnType, StmtExecuteParamFlags) {
+    pub(crate) fn wire_type(&self, flavor: ServerFlavor) -> WireType {
         match self {
             Self::Typed(ty) => ty.wire_type(flavor),
-            Self::Raw { column_type, flags } => (*column_type, *flags),
+            Self::Raw(wire_type) => *wire_type,
         }
     }
 }
@@ -285,7 +281,7 @@ impl<'a> Param<'a> {
 
         let data = match kind {
             ParamKind::Typed(current) => convert_data(data, current, ty)?,
-            ParamKind::Raw { .. } => {
+            ParamKind::Raw(_) => {
                 return Err(ParamError::IncompatibleType { ty, kind: "raw" });
             }
         };
@@ -307,34 +303,30 @@ impl<'a> Param<'a> {
     /// NULL parameter with the given wire type.
     ///
     /// Used by deserialization of commands without long data.
-    pub(crate) fn raw_null(column_type: ColumnType, flags: StmtExecuteParamFlags) -> Self {
+    pub(crate) fn raw_null(wire_type: WireType) -> Self {
         Self {
             data: ParamData::Null,
-            kind: ParamKind::Raw { column_type, flags },
+            kind: ParamKind::Raw(wire_type),
         }
     }
 
     /// Empty value with the given wire type; used for long data markers.
-    pub(crate) fn raw_empty(column_type: ColumnType, flags: StmtExecuteParamFlags) -> Self {
+    pub(crate) fn raw_empty(wire_type: WireType) -> Self {
         Self {
             data: ParamData::Bytes(Cow::Borrowed(&[])),
-            kind: ParamKind::Raw { column_type, flags },
+            kind: ParamKind::Raw(wire_type),
         }
     }
 
     /// Escape hatch: the bytes are written to the values section as is.
     ///
-    /// `value` must already be encoded exactly as the server expects for `column_type`,
+    /// `value` must already be encoded exactly as the server expects for `wire_type`,
     /// including the length prefix for strings and temporal types. Long data is not supported
     /// for raw parameters: a chunk boundary would be ambiguous.
-    pub fn raw(
-        column_type: ColumnType,
-        flags: StmtExecuteParamFlags,
-        value: impl Into<Cow<'a, [u8]>>,
-    ) -> Self {
+    pub fn raw(wire_type: WireType, value: impl Into<Cow<'a, [u8]>>) -> Self {
         Self {
             data: ParamData::Bytes(value.into()),
-            kind: ParamKind::Raw { column_type, flags },
+            kind: ParamKind::Raw(wire_type),
         }
     }
 
@@ -347,7 +339,7 @@ impl<'a> Param<'a> {
     pub fn param_type(&self) -> Option<ParamType> {
         match &self.kind {
             ParamKind::Typed(ty) => Some(*ty),
-            ParamKind::Raw { .. } => None,
+            ParamKind::Raw(_) => None,
         }
     }
 
@@ -360,9 +352,7 @@ impl<'a> Param<'a> {
         match &self.data {
             ParamData::Null => Ok(Value::NULL),
             ParamData::Bytes(data) => match &self.kind {
-                ParamKind::Raw { column_type, flags } => {
-                    decode_raw_value(*column_type, *flags, data)
-                }
+                ParamKind::Raw(wire_type) => decode_raw_value(*wire_type, data),
                 ParamKind::Typed(_) => Ok(Value::Bytes(data.to_vec())),
             },
             ParamData::Int(value) => Ok(Value::Int(*value)),
@@ -397,16 +387,16 @@ impl<'a> Param<'a> {
     }
 
     pub(crate) fn is_raw(&self) -> bool {
-        matches!(&self.kind, ParamKind::Raw { .. })
+        matches!(&self.kind, ParamKind::Raw(_))
     }
 
-    pub(crate) fn wire_type(&self, flavor: ServerFlavor) -> (ColumnType, StmtExecuteParamFlags) {
+    pub(crate) fn wire_type(&self, flavor: ServerFlavor) -> WireType {
         self.kind.wire_type(flavor)
     }
 
     pub(crate) fn inline_len(&self, column_type: ColumnType) -> usize {
         match &self.kind {
-            ParamKind::Raw { .. } => match &self.data {
+            ParamKind::Raw(_) => match &self.data {
                 ParamData::Bytes(data) => data.len(),
                 _ => 0,
             },
@@ -524,11 +514,11 @@ impl<'a> Param<'a> {
 }
 
 impl ParamType {
-    pub(crate) fn wire_type(self, flavor: ServerFlavor) -> (ColumnType, StmtExecuteParamFlags) {
+    pub(crate) fn wire_type(self, flavor: ServerFlavor) -> WireType {
         use ColumnType::*;
         use StmtExecuteParamFlags as Flags;
 
-        match self {
+        let (column_type, flags) = match self {
             ParamType::Null => (MYSQL_TYPE_NULL, Flags::empty()),
             ParamType::Tiny => (MYSQL_TYPE_TINY, Flags::empty()),
             ParamType::Short => (MYSQL_TYPE_SHORT, Flags::empty()),
@@ -552,7 +542,9 @@ impl ParamType {
                 ServerFlavor::MySql => (MYSQL_TYPE_JSON, Flags::empty()),
                 ServerFlavor::MariaDb => (MYSQL_TYPE_VAR_STRING, Flags::empty()),
             },
-        }
+        };
+
+        WireType::new(column_type, flags)
     }
 }
 
@@ -914,20 +906,16 @@ fn put_time(
     }
 }
 /// Decodes raw parameter wire bytes into a [`Value`].
-fn decode_raw_value(
-    column_type: ColumnType,
-    flags: StmtExecuteParamFlags,
-    data: &[u8],
-) -> io::Result<Value> {
+fn decode_raw_value(wire_type: WireType, data: &[u8]) -> io::Result<Value> {
     let mut column_flags = ColumnFlags::empty();
-    column_flags.set(
-        ColumnFlags::UNSIGNED_FLAG,
-        flags.contains(StmtExecuteParamFlags::UNSIGNED),
-    );
+    column_flags.set(ColumnFlags::UNSIGNED_FLAG, wire_type.is_unsigned());
 
     let mut buf = ParseBuf(data);
-    let value =
-        ValueDeserializer::<BinValue>::deserialize((column_type, column_flags), &mut buf)?.0;
+    let value = ValueDeserializer::<BinValue>::deserialize(
+        (wire_type.column_type(), column_flags),
+        &mut buf,
+    )?
+    .0;
 
     if !buf.is_empty() {
         return Err(io::Error::new(

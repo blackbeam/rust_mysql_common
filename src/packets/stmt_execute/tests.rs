@@ -3,6 +3,10 @@
 use super::*;
 use crate::constants::{ColumnType, StmtExecuteParamFlags};
 
+fn wt(column_type: ColumnType, flags: StmtExecuteParamFlags) -> WireType {
+    WireType::new(column_type, flags)
+}
+
 fn text(value: &'static str) -> &'static [u8] {
     value.as_bytes()
 }
@@ -66,7 +70,10 @@ fn assert_typed(
         param.data() == &ParamData::Null && param.long_data_policy() != LongDataMode::External,
     );
     let request = build([param], 1024);
-    assert_eq!(request.params().types(), &[(expected_type, expected_flags)]);
+    assert_eq!(
+        request.params().types(),
+        &[WireType::new(expected_type, expected_flags)]
+    );
 
     let mut expected = vec![bitmap, 0x01, expected_type as u8, expected_flags.bits()];
     expected.extend_from_slice(expected_value);
@@ -213,13 +220,16 @@ fn maps_json_according_to_server_flavor() {
     let request = build_with_flavor([StmtParam::json(text("{}"))], 1024, ServerFlavor::MySql);
     assert_eq!(
         request.params().types(),
-        &[(ColumnType::MYSQL_TYPE_JSON, StmtExecuteParamFlags::empty())]
+        &[wt(
+            ColumnType::MYSQL_TYPE_JSON,
+            StmtExecuteParamFlags::empty()
+        )]
     );
 
     let request = build_with_flavor([StmtParam::json(text("{}"))], 1024, ServerFlavor::MariaDb);
     assert_eq!(
         request.params().types(),
-        &[(
+        &[wt(
             ColumnType::MYSQL_TYPE_VAR_STRING,
             StmtExecuteParamFlags::empty()
         )]
@@ -296,8 +306,7 @@ fn as_type_checks_compatibility_and_range() {
     );
     assert_eq!(
         StmtParam::raw(
-            ColumnType::MYSQL_TYPE_LONG,
-            StmtExecuteParamFlags::empty(),
+            WireType::new(ColumnType::MYSQL_TYPE_LONG, StmtExecuteParamFlags::empty()),
             &[1, 0, 0, 0][..]
         )
         .as_type(ParamType::Long)
@@ -436,7 +445,7 @@ fn null_as_keeps_explicit_type() {
     assert!(request.params().is_null(0));
     assert_eq!(
         request.params().types(),
-        &[(
+        &[wt(
             ColumnType::MYSQL_TYPE_VAR_STRING,
             StmtExecuteParamFlags::empty()
         )]
@@ -482,8 +491,7 @@ fn auto_never_demotes_raw_and_reports_payload_size() {
         StmtExecuteRequestBuilder::new()
             .build(
                 [StmtParam::raw(
-                    ColumnType::MYSQL_TYPE_BLOB,
-                    StmtExecuteParamFlags::empty(),
+                    WireType::new(ColumnType::MYSQL_TYPE_BLOB, StmtExecuteParamFlags::empty()),
                     big
                 )],
                 30
@@ -746,8 +754,7 @@ fn long_data_is_rejected_for_incompatible_params() {
         StmtExecuteRequestBuilder::new()
             .build(
                 [StmtParam::raw(
-                    ColumnType::MYSQL_TYPE_BLOB,
-                    StmtExecuteParamFlags::empty(),
+                    WireType::new(ColumnType::MYSQL_TYPE_BLOB, StmtExecuteParamFlags::empty()),
                     text("x"),
                 )
                 .long_data(LongDataMode::Always)],
@@ -779,7 +786,7 @@ fn json_long_data_depends_on_server_flavor() {
         ServerFlavor::MariaDb,
     );
     assert_eq!(
-        request.params().types()[0].0,
+        request.params().types()[0].column_type(),
         ColumnType::MYSQL_TYPE_VAR_STRING
     );
     assert_eq!(command(&request).long_data().count(), 1);
@@ -815,7 +822,7 @@ fn reuse_types_checks_metadata() {
     assert!(request.params().new_params_bound());
 
     let different_type = ParamsMetadata {
-        types: vec![(
+        types: vec![wt(
             ColumnType::MYSQL_TYPE_VAR_STRING,
             StmtExecuteParamFlags::empty(),
         )],
@@ -824,11 +831,11 @@ fn reuse_types_checks_metadata() {
         request.reuse_types(&different_type).unwrap_err(),
         StmtExecuteMetadataError::TypeMismatch {
             index: 0,
-            expected: (
+            expected: wt(
                 ColumnType::MYSQL_TYPE_VAR_STRING,
                 StmtExecuteParamFlags::empty()
             ),
-            actual: (
+            actual: wt(
                 ColumnType::MYSQL_TYPE_LONGLONG,
                 StmtExecuteParamFlags::empty()
             ),
@@ -903,13 +910,13 @@ fn request_accessors() {
     assert_eq!(request.params().len(), 1);
     assert!(!request.params().is_empty());
     assert_eq!(
-        request.params().column_type(0),
-        Some((
+        request.params().wire_type(0),
+        Some(wt(
             ColumnType::MYSQL_TYPE_LONGLONG,
             StmtExecuteParamFlags::empty()
         ))
     );
-    assert_eq!(request.params().column_type(1), None);
+    assert_eq!(request.params().wire_type(1), None);
 
     let command = ComStmtExecute::new(42, request);
     assert_eq!(command.stmt_id(), 42);
@@ -951,8 +958,7 @@ fn com_stmt_reset_serialization() {
 fn raw_param_is_written_as_is() {
     let request = build(
         [StmtParam::raw(
-            ColumnType::MYSQL_TYPE_LONG,
-            StmtExecuteParamFlags::empty(),
+            WireType::new(ColumnType::MYSQL_TYPE_LONG, StmtExecuteParamFlags::empty()),
             &[1, 2, 3, 4][..],
         )],
         1024,
@@ -980,29 +986,29 @@ fn value_conversions_preserve_legacy_wire_types() {
     assert_eq!(
         request.params().types(),
         &[
-            (ColumnType::MYSQL_TYPE_NULL, StmtExecuteParamFlags::empty()),
-            (
+            wt(ColumnType::MYSQL_TYPE_NULL, StmtExecuteParamFlags::empty()),
+            wt(
                 ColumnType::MYSQL_TYPE_VAR_STRING,
                 StmtExecuteParamFlags::empty()
             ),
-            (
+            wt(
                 ColumnType::MYSQL_TYPE_LONGLONG,
                 StmtExecuteParamFlags::empty()
             ),
-            (
+            wt(
                 ColumnType::MYSQL_TYPE_LONGLONG,
                 StmtExecuteParamFlags::UNSIGNED
             ),
-            (ColumnType::MYSQL_TYPE_FLOAT, StmtExecuteParamFlags::empty()),
-            (
+            wt(ColumnType::MYSQL_TYPE_FLOAT, StmtExecuteParamFlags::empty()),
+            wt(
                 ColumnType::MYSQL_TYPE_DOUBLE,
                 StmtExecuteParamFlags::empty()
             ),
-            (
+            wt(
                 ColumnType::MYSQL_TYPE_DATETIME,
                 StmtExecuteParamFlags::empty()
             ),
-            (ColumnType::MYSQL_TYPE_TIME, StmtExecuteParamFlags::empty()),
+            wt(ColumnType::MYSQL_TYPE_TIME, StmtExecuteParamFlags::empty()),
         ]
     );
 
@@ -1317,8 +1323,7 @@ fn converts_params_to_values() {
 #[test]
 fn values_of_raw_and_long_data_params() {
     let raw = StmtParam::raw(
-        ColumnType::MYSQL_TYPE_LONG,
-        StmtExecuteParamFlags::empty(),
+        WireType::new(ColumnType::MYSQL_TYPE_LONG, StmtExecuteParamFlags::empty()),
         42_i32.to_le_bytes().to_vec(),
     );
     let request = build([raw], 1024);
@@ -1331,8 +1336,10 @@ fn values_of_raw_and_long_data_params() {
     assert!(request.params().values().is_err());
 
     let unsupported = StmtParam::raw(
-        ColumnType::MYSQL_TYPE_TIMESTAMP2,
-        StmtExecuteParamFlags::empty(),
+        WireType::new(
+            ColumnType::MYSQL_TYPE_TIMESTAMP2,
+            StmtExecuteParamFlags::empty(),
+        ),
         Vec::new(),
     );
     let request = build([unsupported], 1024);

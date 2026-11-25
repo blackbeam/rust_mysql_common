@@ -17,14 +17,13 @@ use std::{io, mem};
 use bytes::BufMut;
 
 use crate::{
-    constants::{
-        ColumnType, Command, MariadbBulkIndicator, StmtBulkExecuteFlags, StmtExecuteParamFlags,
-    },
+    constants::{ColumnType, Command, MariadbBulkIndicator, StmtBulkExecuteFlags, WireType},
     io::ParseBuf,
     misc::{
         raw::{
             Const, RawInt,
             int::{LeU16, LeU32},
+            seq::{Seq, Unknown},
         },
         unexpected_buf_eof,
     },
@@ -56,8 +55,8 @@ pub enum BulkExecuteError {
     #[error("parameter {index} type mismatch: expected {expected:?}, actual {actual:?}")]
     TypeMismatch {
         index: usize,
-        expected: (ColumnType, StmtExecuteParamFlags),
-        actual: (ColumnType, StmtExecuteParamFlags),
+        expected: WireType,
+        actual: WireType,
     },
 
     #[error("max_allowed_packet is too small: needed {needed}, limit {limit}")]
@@ -117,7 +116,7 @@ impl<'a> BulkParam<'a> {
         }
     }
 
-    pub(crate) fn wire_type(&self) -> (ColumnType, StmtExecuteParamFlags) {
+    pub(crate) fn wire_type(&self) -> WireType {
         match self {
             Self::Value(param) => param.wire_type(ServerFlavor::MariaDb),
             Self::Default(kind) | Self::Ignore(kind) => kind.wire_type(ServerFlavor::MariaDb),
@@ -165,7 +164,7 @@ impl From<Value> for BulkParam<'static> {
 #[derive(Debug, Clone, PartialEq)]
 pub struct BulkExecuteRequest<'a> {
     flags: StmtBulkExecuteFlags,
-    types: Vec<(ColumnType, StmtExecuteParamFlags)>,
+    types: Vec<WireType>,
     rows: Vec<Vec<BulkParam<'a>>>,
 }
 
@@ -175,7 +174,7 @@ impl<'a> BulkExecuteRequest<'a> {
     }
 
     /// Wire types of the columns.
-    pub fn types(&self) -> &[(ColumnType, StmtExecuteParamFlags)] {
+    pub fn types(&self) -> &[WireType] {
         &self.types
     }
 
@@ -235,8 +234,8 @@ impl<'a> ComStmtBulkExecute<'a> {
         }
 
         for row in &self.request.rows {
-            for (param, (column_type, _)) in row.iter().zip(&self.request.types) {
-                len += 1 + param.inline_len(*column_type);
+            for (param, wire_type) in row.iter().zip(&self.request.types) {
+                len += 1 + param.inline_len(wire_type.column_type());
             }
         }
 
@@ -256,18 +255,15 @@ impl MySerialize for ComStmtBulkExecute<'_> {
             .flags
             .contains(StmtBulkExecuteFlags::SEND_TYPES_TO_SERVER)
         {
-            for (column_type, flags) in &self.request.types {
-                buf.put_u8(*column_type as u8);
-                buf.put_u8(flags.bits());
-            }
+            Seq::<WireType, Unknown>::new(self.request.types.as_slice()).serialize(buf);
         }
 
         for row in &self.request.rows {
-            for (param, (column_type, _)) in row.iter().zip(&self.request.types) {
+            for (param, wire_type) in row.iter().zip(&self.request.types) {
                 buf.put_u8(param.indicator().into());
                 match param {
                     BulkParam::Value(value) if !value.data().is_null() => {
-                        value.serialize_value(*column_type, buf);
+                        value.serialize_value(wire_type.column_type(), buf);
                     }
                     _ => {}
                 }
@@ -285,7 +281,7 @@ pub struct ComStmtBulkExecuteCtx<'a> {
     /// Number of parameters per row (the statement arity).
     pub num_params: u16,
     /// Types used when `SEND_TYPES_TO_SERVER` is not set; ignored otherwise.
-    pub types: Option<&'a [(ColumnType, StmtExecuteParamFlags)]>,
+    pub types: Option<&'a [WireType]>,
 }
 
 impl<'a> ComStmtBulkExecuteCtx<'a> {
@@ -329,19 +325,9 @@ fn deserialize_request<'de>(
     }
 
     let types = if flags.contains(StmtBulkExecuteFlags::SEND_TYPES_TO_SERVER) {
-        let mut types_buf = buf
-            .checked_eat_buf(num_params * 2)
-            .ok_or_else(unexpected_buf_eof)?;
-        let mut types = Vec::with_capacity(num_params);
-
-        for _ in 0..num_params {
-            let column_type = ColumnType::try_from(types_buf.eat_u8())
-                .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
-            let param_flags = StmtExecuteParamFlags::from_bits_retain(types_buf.eat_u8());
-            types.push((column_type, param_flags));
-        }
-
-        types
+        buf.parse::<Seq<WireType, Unknown>>(num_params)?
+            .0
+            .into_owned()
     } else {
         let types = ctx.types.ok_or_else(|| {
             invalid_data("parameter types are required when SEND_TYPES_TO_SERVER is not set")
@@ -359,7 +345,7 @@ fn deserialize_request<'de>(
     while !buf.is_empty() {
         let mut row = Vec::with_capacity(num_params);
 
-        for &(column_type, param_flags) in &types {
+        for &wire_type in &types {
             let indicator = MariadbBulkIndicator::try_from(
                 buf.checked_eat_u8().ok_or_else(unexpected_buf_eof)?,
             )
@@ -367,23 +353,18 @@ fn deserialize_request<'de>(
 
             let param = match indicator {
                 MariadbBulkIndicator::BULK_INDICATOR_NONE => BulkParam::Value(Param::raw(
-                    column_type,
-                    param_flags,
-                    eat_param_value(column_type, buf)?,
+                    wire_type,
+                    eat_param_value(wire_type.column_type(), buf)?,
                 )),
                 MariadbBulkIndicator::BULK_INDICATOR_NULL => {
-                    BulkParam::Value(Param::raw_null(column_type, param_flags))
+                    BulkParam::Value(Param::raw_null(wire_type))
                 }
                 MariadbBulkIndicator::BULK_INDICATOR_DEFAULT => {
-                    BulkParam::Default(ParamKind::Raw {
-                        column_type,
-                        flags: param_flags,
-                    })
+                    BulkParam::Default(ParamKind::Raw(wire_type))
                 }
-                MariadbBulkIndicator::BULK_INDICATOR_IGNORE => BulkParam::Ignore(ParamKind::Raw {
-                    column_type,
-                    flags: param_flags,
-                }),
+                MariadbBulkIndicator::BULK_INDICATOR_IGNORE => {
+                    BulkParam::Ignore(ParamKind::Raw(wire_type))
+                }
             };
 
             row.push(param);
@@ -415,7 +396,7 @@ pub struct BulkExecuteRequestBuilder<'a> {
     send_types: Option<bool>,
     rows: Vec<Vec<BulkParam<'a>>>,
     arity: Option<usize>,
-    types: Vec<(ColumnType, StmtExecuteParamFlags)>,
+    types: Vec<WireType>,
     payload_len: usize,
     first_batch: bool,
 }
@@ -526,8 +507,8 @@ impl<'a> BulkExecuteRequestBuilder<'a> {
 
         let mut row_len = 0;
 
-        for (param, (column_type, _)) in params.iter().zip(&types) {
-            row_len += 1 + param.inline_len(*column_type);
+        for (param, wire_type) in params.iter().zip(&types) {
+            row_len += 1 + param.inline_len(wire_type.column_type());
         }
 
         if fixed_len + self.payload_len + row_len > self.max_allowed_packet {

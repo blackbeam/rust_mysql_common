@@ -1,4 +1,5 @@
 use super::*;
+use crate::constants::StmtExecuteParamFlags;
 use crate::param::ParamType;
 
 fn text(value: &'static str) -> &'static [u8] {
@@ -107,11 +108,11 @@ fn rejects_bad_rows() {
         builder.add_row([Param::uint(1)]).unwrap_err(),
         BulkExecuteError::TypeMismatch {
             index: 0,
-            expected: (
+            expected: WireType::new(
                 ColumnType::MYSQL_TYPE_LONGLONG,
                 StmtExecuteParamFlags::empty()
             ),
-            actual: (
+            actual: WireType::new(
                 ColumnType::MYSQL_TYPE_LONGLONG,
                 StmtExecuteParamFlags::UNSIGNED
             ),
@@ -296,11 +297,11 @@ fn rejects_type_change_between_batches() {
         builder.add_row([Param::uint(2)]).unwrap_err(),
         BulkExecuteError::TypeMismatch {
             index: 0,
-            expected: (
+            expected: WireType::new(
                 ColumnType::MYSQL_TYPE_LONGLONG,
                 StmtExecuteParamFlags::empty()
             ),
-            actual: (
+            actual: WireType::new(
                 ColumnType::MYSQL_TYPE_LONGLONG,
                 StmtExecuteParamFlags::UNSIGNED
             ),
@@ -316,7 +317,7 @@ fn json_maps_to_var_string() {
     let request = builder.build().unwrap();
     assert_eq!(
         request.types(),
-        &[(
+        &[WireType::new(
             ColumnType::MYSQL_TYPE_VAR_STRING,
             StmtExecuteParamFlags::empty()
         )]
@@ -413,17 +414,17 @@ fn deserializes_default_and_ignore() {
     assert_eq!(serialize(&parsed), bytes);
     assert_eq!(
         parsed.request().rows()[0][1],
-        BulkParam::Default(ParamKind::Raw {
-            column_type: ColumnType::MYSQL_TYPE_VAR_STRING,
-            flags: StmtExecuteParamFlags::empty()
-        })
+        BulkParam::Default(ParamKind::Raw(WireType::new(
+            ColumnType::MYSQL_TYPE_VAR_STRING,
+            StmtExecuteParamFlags::empty()
+        )))
     );
     assert_eq!(
         parsed.request().rows()[0][2],
-        BulkParam::Ignore(ParamKind::Raw {
-            column_type: ColumnType::MYSQL_TYPE_VAR_STRING,
-            flags: StmtExecuteParamFlags::empty()
-        })
+        BulkParam::Ignore(ParamKind::Raw(WireType::new(
+            ColumnType::MYSQL_TYPE_VAR_STRING,
+            StmtExecuteParamFlags::empty()
+        )))
     );
 }
 
@@ -440,7 +441,7 @@ fn bulk_param_from_value() {
     assert_eq!(
         ParamKind::from(ParamType::Json)
             .wire_type(ServerFlavor::MariaDb)
-            .0,
+            .column_type(),
         ColumnType::MYSQL_TYPE_VAR_STRING
     );
 }
