@@ -544,11 +544,21 @@ mod test {
         use std::convert::TryFrom;
 
         use crate::{
-            constants::ColumnType,
+            constants::{ColumnType, MAX_PAYLOAD_LEN},
             io::WriteMysqlExt,
-            packets::{Column, ComStmtExecuteRequestBuilder, NullBitmap},
+            packets::{Column, ComStmtExecute, NullBitmap, StmtExecuteRequestBuilder, StmtParam},
+            proto::MySerialize,
             value::{ClientSide, Value},
         };
+
+        fn build_body(values: &[Value]) -> Vec<u8> {
+            let request = StmtExecuteRequestBuilder::new()
+                .build(values.iter().map(StmtParam::from), MAX_PAYLOAD_LEN)
+                .unwrap();
+            let mut body = Vec::new();
+            ComStmtExecute::new(0, request).serialize(&mut body);
+            body
+        }
 
         #[bench]
         fn bench_build_stmt_execute_request(bencher: &mut test::Bencher) {
@@ -584,10 +594,10 @@ mod test {
                 Value::Bytes(b"MYSQL_TYPE_VECTOR".to_vec()),
             ];
 
-            let (body, _) = ComStmtExecuteRequestBuilder::new(0).build(&*values);
+            let body = build_body(&values);
 
             bencher.bytes = body.len() as u64;
-            bencher.iter(|| ComStmtExecuteRequestBuilder::new(0).build(&*values));
+            bencher.iter(|| build_body(&values));
         }
 
         #[cfg(feature = "nightly")]
@@ -636,11 +646,11 @@ mod test {
                 Value::Bytes(b"MYSQL_TYPE_VECTOR".to_vec()),
             ];
 
-            let (body, _) = ComStmtExecuteRequestBuilder::new(0).build(&*values);
+            let body = build_body(&values);
 
             let bitmap_len = NullBitmap::<ClientSide>::bitmap_len(values.len());
 
-            let meta_offset = ComStmtExecuteRequestBuilder::NULL_BITMAP_OFFSET + bitmap_len + 1;
+            let meta_offset = 10 + bitmap_len + 1;
             let meta_len = values.len() * 2;
             let columns = body[meta_offset..(meta_offset + meta_len)]
                 .chunks(2)
@@ -648,16 +658,8 @@ mod test {
                 .collect::<Vec<_>>();
 
             let mut data = vec![0x00];
-            data.extend_from_slice(
-                &body[ComStmtExecuteRequestBuilder::NULL_BITMAP_OFFSET
-                    ..(ComStmtExecuteRequestBuilder::NULL_BITMAP_OFFSET + bitmap_len)],
-            );
-            data.extend_from_slice(
-                &body[(ComStmtExecuteRequestBuilder::NULL_BITMAP_OFFSET
-                    + bitmap_len
-                    + 1
-                    + 2 * values.len())..],
-            );
+            data.extend_from_slice(&body[10..(10 + bitmap_len)]);
+            data.extend_from_slice(&body[(10 + bitmap_len + 1 + 2 * values.len())..]);
 
             bencher.bytes = data.len() as u64;
             bencher.iter(|| Value::read_bin_many::<ClientSide>(&*data, &*columns).unwrap());
