@@ -142,6 +142,8 @@ macro_rules! params {
 pub mod auth;
 pub mod collations;
 pub mod constants;
+#[cfg(feature = "crypto")]
+#[cfg_attr(docsrs, doc(cfg(feature = "crypto")))]
 pub mod crypto;
 pub mod io;
 pub mod misc;
