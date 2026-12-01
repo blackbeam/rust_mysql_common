@@ -1,20 +1,23 @@
-use sha2::{Digest as _, Sha256};
+use crate::auth::{common::xor, plugins::mysql_native_password::SCRAMBLE_LENGTH};
+#[cfg(feature = "crypto")]
+use crate::{auth::common::to_u8_32, crypto};
 
-use crate::{
-    auth::{
-        common::{to_u8_32, xor},
-        plugins::mysql_native_password::SCRAMBLE_LENGTH,
-    },
-    crypto,
-};
-
+#[cfg(feature = "crypto")]
 const REQUEST_SERVER_KEY: u8 = 0x02;
+#[cfg(feature = "crypto")]
 const FAST_AUTH_SUCCESS: u8 = 0x03;
+#[cfg(feature = "crypto")]
 const PERFORM_FULL_AUTHENTICATION: u8 = 0x04;
 
+#[cfg(feature = "crypto")]
 #[derive(Debug, Default)]
 pub struct CachingSha2Password(State);
 
+#[cfg(not(feature = "crypto"))]
+#[derive(Debug, Default)]
+pub struct CachingSha2Password(());
+
+#[cfg(feature = "crypto")]
 #[derive(Debug, Default, Clone, Copy)]
 enum State {
     /// Waiting for initial handshake scramble
@@ -36,6 +39,8 @@ enum State {
     Done,
 }
 
+#[cfg_attr(docsrs, doc(cfg(feature = "crypto")))]
+#[cfg(feature = "crypto")]
 impl super::ChallengeResponsePlugin for CachingSha2Password {
     fn run<C: super::Context>(
         &mut self,
@@ -110,6 +115,22 @@ impl super::ChallengeResponsePlugin for CachingSha2Password {
     }
 }
 
+#[cfg(not(feature = "crypto"))]
+impl super::ChallengeResponsePlugin for CachingSha2Password {
+    fn run<C: super::Context>(
+        &mut self,
+        _ctx: C,
+        _challenge: &[u8],
+    ) -> Result<super::Response, super::Error> {
+        Err(super::Error::FeatureRequired("mysql_common/crypto"))
+    }
+
+    fn password_hash<C: super::Context>(&self, _ctx: C) -> Option<Vec<u8>> {
+        None
+    }
+}
+
+#[cfg(feature = "crypto")]
 fn encrypt_pass(pass: &[u8], scramble: &[u8], key: &[u8]) -> Result<super::Response, super::Error> {
     let mut pass = pass.to_vec();
     pass.push(0x00);
@@ -130,34 +151,47 @@ fn encrypt_pass(pass: &[u8], scramble: &[u8], key: &[u8]) -> Result<super::Respo
 /// Scramble algorithm used in cached_sha2_password fast path.
 ///
 /// XOR(SHA256(password), SHA256(SHA256(SHA256(password)), nonce))
+#[cfg_attr(docsrs, doc(cfg(feature = "crypto")))]
+#[cfg(feature = "crypto")]
 pub fn scramble_sha256(nonce: &[u8; SCRAMBLE_LENGTH], password: &[u8]) -> Option<[u8; 32]> {
-    fn sha256_1(bytes: impl AsRef<[u8]>) -> [u8; 32] {
-        let mut hasher = Sha256::default();
-        hasher.update(bytes.as_ref());
-        to_u8_32(hasher.finalize())
-    }
+    scramble_sha256_with(nonce, password, sha256)
+}
 
-    fn sha256_2(bytes1: impl AsRef<[u8]>, bytes2: impl AsRef<[u8]>) -> [u8; 32] {
-        let mut hasher = Sha256::default();
-        hasher.update(bytes1.as_ref());
-        hasher.update(bytes2.as_ref());
-        to_u8_32(hasher.finalize())
-    }
-
+/// [`scramble_sha256`] over a caller-supplied SHA-256.
+///
+/// `sha256` must return the SHA-256 digest of the concatenation of its inputs.
+/// This lets the caller compute the scramble with its own digest
+/// implementation, for example when the `crypto` feature is disabled.
+pub fn scramble_sha256_with(
+    nonce: &[u8; SCRAMBLE_LENGTH],
+    password: &[u8],
+    sha256: impl Fn(&[&[u8]]) -> [u8; 32],
+) -> Option<[u8; 32]> {
     if password.is_empty() {
         return None;
     }
 
-    Some(xor(
-        sha256_1(password),
-        sha256_2(sha256_1(sha256_1(password)), nonce),
-    ))
+    let stage1 = sha256(&[password]);
+    let stage2 = sha256(&[&stage1]);
+    Some(xor(stage1, sha256(&[&stage2, nonce])))
+}
+
+#[cfg(feature = "crypto")]
+fn sha256(parts: &[&[u8]]) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+
+    let mut hasher = Sha256::default();
+    for part in parts {
+        hasher.update(part);
+    }
+    to_u8_32(hasher.finalize())
 }
 
 #[cfg(test)]
 mod test {
     use super::*;
 
+    #[cfg(feature = "crypto")]
     #[test]
     fn should_compute_scrambled_password() {
         let scr = [
@@ -174,6 +208,27 @@ mod test {
                 0xda, 0x07, 0x7e, 0xd7, 0x57, 0x85, 0x63, 0xc1, 0xa8, 0x0e, 0xb8, 0x16, 0xc8, 0x21,
                 0x19, 0xb6, 0x8d, 0x2e,
             ]
+        );
+    }
+
+    #[test]
+    fn should_use_the_supplied_digest() {
+        // A stand-in digest: the first byte is the first input byte, the rest
+        // is the total input length, so the argument order is visible.
+        let digest = |parts: &[&[u8]]| {
+            let mut out = [parts.iter().map(|x| x.len()).sum::<usize>() as u8; 32];
+            out[0] = parts[0][0];
+            out
+        };
+        // SHA256(password) = [b'p', 8, ..], SHA256(SHA256(password)) = [b'p', 32, ..],
+        // SHA256(SHA256(SHA256(password)), nonce) = [b'p', 52, ..].
+        let mut expected = [8 ^ 52; 32];
+        expected[0] = 0;
+        let output = scramble_sha256_with(&[0; SCRAMBLE_LENGTH], b"password", digest);
+        assert_eq!(output, Some(expected));
+        assert_eq!(
+            scramble_sha256_with(&[0; SCRAMBLE_LENGTH], b"", digest),
+            None
         );
     }
 }

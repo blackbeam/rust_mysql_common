@@ -185,3 +185,44 @@ pub trait ChallengeResponsePlugin {
     /// Returns `None` if called mid-authentication or if plugin does not support the feature.
     fn password_hash<C: Context>(&self, ctx: C) -> Option<Vec<u8>>;
 }
+
+#[cfg(all(test, not(feature = "crypto")))]
+mod test {
+    use super::*;
+
+    struct Ctx;
+
+    impl Context for Ctx {
+        fn pass(&self) -> &[u8] {
+            b"password"
+        }
+        fn is_ipc_transport(&self) -> bool {
+            false
+        }
+        fn is_tls_transport(&self) -> bool {
+            true
+        }
+        fn scramble(&self) -> &[u8] {
+            &[0; 20]
+        }
+        fn server_key_pem(&self) -> Option<&[u8]> {
+            None
+        }
+    }
+
+    #[test]
+    fn digest_based_plugins_require_the_crypto_feature() {
+        for plugin in [
+            AuthPlugin::MysqlNativePassword,
+            AuthPlugin::CachingSha2Password,
+            AuthPlugin::Sha256Password,
+        ] {
+            let mut proc = AuthProc::init(&plugin).unwrap();
+            assert_eq!(
+                proc.run(Ctx, &[0; 20]),
+                Err(Error::FeatureRequired("mysql_common/crypto"))
+            );
+            assert_eq!(proc.password_hash(Ctx), None);
+        }
+    }
+}

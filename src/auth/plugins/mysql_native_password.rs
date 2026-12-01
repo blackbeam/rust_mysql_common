@@ -1,6 +1,3 @@
-use sha1::Sha1;
-use sha2::Digest as _;
-
 use crate::auth::common::xor;
 
 /// Handshake packet scramble length since MySql 4.1
@@ -9,6 +6,8 @@ pub const SCRAMBLE_LENGTH: usize = 20;
 #[derive(Debug, Default)]
 pub struct MysqlNativePassword(());
 
+#[cfg_attr(docsrs, doc(cfg(feature = "crypto")))]
+#[cfg(feature = "crypto")]
 impl super::ChallengeResponsePlugin for MysqlNativePassword {
     fn run<C: super::Context>(
         &mut self,
@@ -27,40 +26,69 @@ impl super::ChallengeResponsePlugin for MysqlNativePassword {
     }
 
     fn password_hash<C: super::Context>(&self, ctx: C) -> Option<Vec<u8>> {
-        let first = Sha1::digest(ctx.pass());
-        Some(Sha1::digest(first).to_vec())
+        Some(sha1(&[&sha1(&[ctx.pass()])]).to_vec())
+    }
+}
+
+#[cfg(not(feature = "crypto"))]
+impl super::ChallengeResponsePlugin for MysqlNativePassword {
+    fn run<C: super::Context>(
+        &mut self,
+        _ctx: C,
+        _challenge: &[u8],
+    ) -> Result<super::Response, super::Error> {
+        Err(super::Error::FeatureRequired("mysql_common/crypto"))
+    }
+
+    fn password_hash<C: super::Context>(&self, _ctx: C) -> Option<Vec<u8>> {
+        None
     }
 }
 
 /// Scramble algorithm used in mysql_native_password.
 ///
 /// SHA1(password) XOR SHA1(nonce, SHA1(SHA1(password)))
+#[cfg_attr(docsrs, doc(cfg(feature = "crypto")))]
+#[cfg(feature = "crypto")]
 pub fn scramble_native(nonce: &[u8], password: &[u8]) -> Option<[u8; 20]> {
-    fn sha1_1(bytes: impl AsRef<[u8]>) -> [u8; 20] {
-        Sha1::digest(bytes).into()
-    }
+    scramble_native_with(nonce, password, sha1)
+}
 
-    fn sha1_2(bytes1: impl AsRef<[u8]>, bytes2: impl AsRef<[u8]>) -> [u8; 20] {
-        let mut hasher = Sha1::new();
-        hasher.update(bytes1.as_ref());
-        hasher.update(bytes2.as_ref());
-        hasher.finalize().into()
-    }
-
+/// [`scramble_native`] over a caller-supplied SHA-1.
+///
+/// `sha1` must return the SHA-1 digest of the concatenation of its inputs.
+/// This lets the caller compute the scramble with its own digest
+/// implementation, for example when the `crypto` feature is disabled.
+pub fn scramble_native_with(
+    nonce: &[u8],
+    password: &[u8],
+    sha1: impl Fn(&[&[u8]]) -> [u8; 20],
+) -> Option<[u8; 20]> {
     if password.is_empty() {
         return None;
     }
 
-    Some(xor(
-        sha1_1(password),
-        sha1_2(nonce, sha1_1(sha1_1(password))),
-    ))
+    let stage1 = sha1(&[password]);
+    let stage2 = sha1(&[&stage1]);
+    Some(xor(stage1, sha1(&[nonce, &stage2])))
+}
+
+#[cfg(feature = "crypto")]
+fn sha1(parts: &[&[u8]]) -> [u8; 20] {
+    use sha1::{Digest, Sha1};
+
+    let mut hasher = Sha1::new();
+    for part in parts {
+        hasher.update(part);
+    }
+    hasher.finalize().into()
 }
 
 #[cfg(test)]
 mod test {
     use super::*;
 
+    #[cfg(feature = "crypto")]
     #[test]
     fn should_compute_scrambled_password() {
         let scr = [
@@ -77,5 +105,16 @@ mod test {
                 0x9f, 0xad, 0xba, 0x90, 0x6b, 0x70,
             ]
         );
+    }
+
+    #[test]
+    fn should_use_the_supplied_digest() {
+        // A stand-in digest: every byte is the total input length.
+        let digest = |parts: &[&[u8]]| [parts.iter().map(|x| x.len()).sum::<usize>() as u8; 20];
+        // SHA1(password) = [8; 20], SHA1(SHA1(password)) = [20; 20],
+        // SHA1(nonce, [20; 20]) = [40; 20].
+        let output = scramble_native_with(&[0; 20], b"password", digest);
+        assert_eq!(output, Some([8 ^ 40; 20]));
+        assert_eq!(scramble_native_with(&[0; 20], b"", digest), None);
     }
 }
