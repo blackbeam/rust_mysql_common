@@ -86,11 +86,19 @@ implementing the [`ChallengeResponsePlugin`] trait.
 | `frunk`          | Enables `FromRow` for `frunk::Hlist!` types          | 🔴      |
 | `derive`         | Enables [`FromValue` and `FromRow` derive macros][2] | 🟢      |
 | `binlog`         | Binlog-related functionality                         | 🔴      |
+| `crypto`         | Built-in SHA-1, SHA-2 and RSA for the auth plugins   | 🟢      |
 | `client_ed25519` | Enables [ed25519] authentication plugin support      | 🔴      |
 | `client_parsec`  | Enables [parsec] authentication plugin support       | 🔴      |
 
 [ed25519]: https://mariadb.com/kb/en/authentication-plugin-ed25519/
 [parsec]: https://mariadb.com/kb/en/authentication-plugin-parsec/
+
+Without the `crypto` feature the crate links no digest or cipher implementation.
+The `MysqlNativePassword`, `CachingSha2Password` and `Sha256Password` plugins then
+return `Error::FeatureRequired`, and the `crypto` module is not available. Callers that
+bring their own digests (for example a FIPS 140-3 validated module) can still compute the
+scrambles with `scramble_native_with` and `scramble_sha256_with`. `client_ed25519` and
+`client_parsec` enable `crypto`.
 
 # Derive Macros
 

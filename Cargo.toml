@@ -30,7 +30,7 @@ exclude = [
 travis-ci = { repository = "blackbeam/rust_mysql_common" }
 
 [dependencies]
-base64 = "0.22"
+base64 = { version = "0.22", optional = true }
 bigdecimal = { version = ">=0.3, <0.5", optional = true }
 bitflags = "2.3"
 bitvec = { version = "1.0", optional = true }
@@ -45,8 +45,8 @@ curve25519-dalek = { version = "5", optional = true }
 ed25519-dalek = { version = "3", features = ["rand_core"], optional = true }
 flate2 = { version = "1.0", default-features = false }
 frunk = { version = ">=0.5, <0.6", optional = true }
-getrandom = { version = "0.4", features = ["std"] }
-hex = "0.4"
+getrandom = { version = "0.4", features = ["std"], optional = true }
+hex = { version = "0.4", optional = true }
 num-bigint = { version = ">=0.5, <0.6" }
 num-traits = { version = "0.2", features = ["i128"] }
 pbkdf2 = { version = "0.13", default-features = false, features = [
@@ -56,8 +56,8 @@ pbkdf2 = { version = "0.13", default-features = false, features = [
 rand = { version = "0.10", optional = true }
 regex = "1.5"
 rust_decimal = { version = "1.0", optional = true }
-sha1 = "0.11"
-sha2 = "0.11"
+sha1 = { version = "0.11", optional = true }
+sha2 = { version = "0.11", optional = true }
 thiserror = "2"
 time = { version = "0.3", default-features = false, features = [
     "parsing",
@@ -95,10 +95,10 @@ strip = "debuginfo"
 incremental = false
 
 [features]
-default = ["flate2/zlib", "derive"]
+default = ["flate2/zlib", "derive", "crypto"]
 test = ["derive", "time", "bindgen", "dep:cc", "dep:cmake", "dep:subprocess"]
 derive = ["mysql-common-derive"]
-binlog = ["bitvec", "dep:zstd"]
+binlog = ["bitvec", "dep:zstd", "dep:base64"]
 nightly = ["test"]
 
 bigdecimal = ['dep:bigdecimal']
@@ -107,8 +107,9 @@ chrono = ['dep:chrono']
 frunk = ['dep:frunk']
 rust_decimal = ['dep:rust_decimal']
 time = ['dep:time']
-client_ed25519 = ['dep:curve25519-dalek']
-client_parsec = ['dep:ed25519-dalek', 'dep:pbkdf2', 'dep:rand']
+crypto = ['dep:base64', 'dep:getrandom', 'dep:hex', 'dep:sha1', 'dep:sha2']
+client_ed25519 = ['crypto', 'dep:curve25519-dalek']
+client_parsec = ['crypto', 'dep:ed25519-dalek', 'dep:pbkdf2', 'dep:rand']
 
 [package.metadata.docs.rs]
 rustdoc-args = ["--cfg", "docsrs"]
@@ -122,4 +123,5 @@ features = [
     "derive",
     "binlog",
     "frunk",
+    "crypto",
 ]
