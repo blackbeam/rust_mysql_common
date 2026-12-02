@@ -546,18 +546,22 @@ mod test {
         use crate::{
             constants::{ColumnType, MAX_PAYLOAD_LEN},
             io::WriteMysqlExt,
-            packets::{Column, ComStmtExecute, NullBitmap, StmtExecuteRequestBuilder, StmtParam},
-            proto::MySerialize,
+            packets::{Column, NullBitmap, StmtExecuteRequestBuilder, StmtParam},
             value::{ClientSide, Value},
         };
 
         fn build_body(values: &[Value]) -> Vec<u8> {
-            let request = StmtExecuteRequestBuilder::new()
-                .build(values.iter().map(StmtParam::from), MAX_PAYLOAD_LEN)
-                .unwrap();
-            let mut body = Vec::new();
-            ComStmtExecute::new(0, request).serialize(&mut body);
-            body
+            let mut builder = StmtExecuteRequestBuilder::new(
+                MAX_PAYLOAD_LEN,
+                u16::try_from(values.len()).unwrap(),
+            )
+            .unwrap();
+
+            for value in values {
+                builder.add_param(StmtParam::from(value)).unwrap();
+            }
+
+            builder.build(0).unwrap().into_body()
         }
 
         #[bench]

@@ -109,7 +109,7 @@ pub use self::bulk_execute::{
 };
 
 pub use self::stmt_execute::{
-    ComStmtExecute, ComStmtExecuteCtx, ComStmtReset, LongDataMode, ParamsMetadata,
+    ComStmtExecute, ComStmtExecuteCtx, ComStmtReset, LongDataMode, LongDataParam, ParamsMetadata,
     StmtExecuteError, StmtExecuteMetadataError, StmtExecuteParams, StmtExecuteRequest,
     StmtExecuteRequestBuilder, StmtParam,
 };

@@ -6,7 +6,7 @@
 // option. All files in the project carrying such notice may not be copied,
 // modified, or distributed except according to those terms.
 
-use std::{borrow::Cow, cmp::Reverse, io};
+use std::{borrow::Cow, io};
 
 use bytes::BufMut;
 
@@ -80,10 +80,13 @@ pub enum StmtExecuteError {
 
     #[error("parameter {index}: field `{field}` is invalid")]
     InvalidParam { index: usize, field: &'static str },
+
+    #[error(transparent)]
+    Metadata(#[from] StmtExecuteMetadataError),
 }
 
-/// Errors of [`StmtExecuteRequest::reuse_types`] and
-/// [`StmtExecuteRequest::reuse_types_unchecked`].
+/// Errors of [`StmtExecuteRequestBuilder::reuse_types`] and
+/// [`StmtExecuteRequestBuilder::reuse_types_unchecked`].
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum StmtExecuteMetadataError {
     #[error("parameter count mismatch: expected {expected}, actual {actual}")]
@@ -410,39 +413,6 @@ impl<'a> StmtExecuteParams<'a> {
         self.params.iter().map(StmtParam::value).collect()
     }
 
-    /// Switches `NEW_PARAMS_BOUND` off after checking that the types match.
-    ///
-    /// Returns an error if types mismatch.
-    pub(crate) fn reuse_types(
-        &mut self,
-        types: &[WireType],
-    ) -> Result<(), StmtExecuteMetadataError> {
-        if self.types.len() != types.len() {
-            return Err(StmtExecuteMetadataError::ParamCountMismatch {
-                expected: types.len(),
-                actual: self.types.len(),
-            });
-        }
-
-        for (index, (expected, actual)) in types.iter().zip(&self.types).enumerate() {
-            if expected != actual {
-                return Err(StmtExecuteMetadataError::TypeMismatch {
-                    index,
-                    expected: *expected,
-                    actual: *actual,
-                });
-            }
-        }
-
-        self.new_params_bound = false;
-        Ok(())
-    }
-
-    /// Same as [`StmtExecuteParams::reuse_types`] without the element-wise type check.
-    pub(crate) fn reuse_types_unchecked(&mut self) {
-        self.new_params_bound = false;
-    }
-
     /// Iterator over `COM_STMT_SEND_LONG_DATA` packets.
     ///
     /// The iterator is lazy and allocates nothing: it scans parameters on demand and borrows
@@ -575,15 +545,75 @@ impl ParamsMetadata {
     }
 }
 
-/// Parameters part of a `COM_STMT_EXECUTE` data.
+/// A ready-to-send `COM_STMT_EXECUTE` packet.
 #[derive(Debug, Clone, PartialEq)]
-pub struct StmtExecuteRequest<'a> {
+pub struct StmtExecuteRequest {
+    body: Vec<u8>,
+    metadata: ParamsMetadata,
+    long_data: Vec<u16>,
+}
+
+impl StmtExecuteRequest {
+    /// Complete command body (including the command byte and `stmt_id`).
+    pub fn body(&self) -> &[u8] {
+        &self.body
+    }
+
+    /// Consumes the request and returns the complete command body.
+    pub fn into_body(self) -> Vec<u8> {
+        self.body
+    }
+
+    /// Parameter types captured while building.
+    pub fn metadata(&self) -> &ParamsMetadata {
+        &self.metadata
+    }
+
+    /// Parameters sent through `COM_STMT_SEND_LONG_DATA`.
+    ///
+    /// This is a declaration made by the builder,
+    /// this does not mean the caller actually sent the chunks.
+    pub fn long_data_params(&self) -> &[u16] {
+        &self.long_data
+    }
+}
+
+define_header!(
+    ComStmtExecuteHeader,
+    COM_STMT_EXECUTE,
+    InvalidComStmtExecuteHeader
+);
+
+/// Structural representation of a `COM_STMT_EXECUTE` packet.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ComStmtExecute<'a> {
+    __header: ComStmtExecuteHeader,
+    stmt_id: u32,
     flags: CursorType,
     iteration_count: u32,
     params: StmtExecuteParams<'a>,
 }
 
-impl<'a> StmtExecuteRequest<'a> {
+impl<'a> ComStmtExecute<'a> {
+    pub fn new(
+        stmt_id: u32,
+        flags: CursorType,
+        iteration_count: u32,
+        params: StmtExecuteParams<'a>,
+    ) -> Self {
+        Self {
+            __header: ComStmtExecuteHeader::new(),
+            stmt_id,
+            flags,
+            iteration_count,
+            params,
+        }
+    }
+
+    pub fn stmt_id(&self) -> u32 {
+        self.stmt_id
+    }
+
     pub fn flags(&self) -> CursorType {
         self.flags
     }
@@ -596,108 +626,9 @@ impl<'a> StmtExecuteRequest<'a> {
         &self.params
     }
 
-    /// Snapshot of the types for a later [`StmtExecuteRequest::reuse_types`].
-    ///
-    /// This is a *client-side* snapshot: it is not proof that the server accepted these types.
-    /// `NEW_PARAMS_BOUND = 0` is only safe after a successful execute of the target statement
-    /// with the same parameter types (see [`StmtExecuteRequest::reuse_types`]).
-    pub fn metadata(&self) -> ParamsMetadata {
-        ParamsMetadata {
-            types: self.params.types.clone(),
-        }
-    }
-
-    /// Same as [`StmtExecuteRequest::metadata`], but moves the type array out of the request.
-    ///
-    /// Avoids the allocation; the request can no longer be reused afterwards.
-    pub fn into_metadata(self) -> ParamsMetadata {
-        ParamsMetadata {
-            types: self.params.types,
-        }
-    }
-
-    /// Switches `NEW_PARAMS_BOUND` off after checking that the types match `metadata`.
-    pub fn reuse_types(
-        &mut self,
-        metadata: &ParamsMetadata,
-    ) -> Result<(), StmtExecuteMetadataError> {
-        self.check_metadata(metadata)?;
-        self.params.reuse_types(&metadata.types)
-    }
-
-    /// Switches `NEW_PARAMS_BOUND` off without the element-wise type check.
-    ///
-    /// Only the parameter count is checked. Intended for `TypeReuse::AssumeSame`; a violated
-    /// guarantee can desynchronize the server's packet parser.
-    pub fn reuse_types_unchecked(
-        &mut self,
-        metadata: &ParamsMetadata,
-    ) -> Result<(), StmtExecuteMetadataError> {
-        self.check_metadata(metadata)?;
-        debug_assert_eq!(self.params.types, metadata.types);
-        self.params.reuse_types_unchecked();
-        Ok(())
-    }
-
-    fn check_metadata(&self, metadata: &ParamsMetadata) -> Result<(), StmtExecuteMetadataError> {
-        if self.params.len() != metadata.len() {
-            return Err(StmtExecuteMetadataError::ParamCountMismatch {
-                expected: metadata.len(),
-                actual: self.params.len(),
-            });
-        }
-
-        Ok(())
-    }
-}
-
-define_header!(
-    ComStmtExecuteHeader,
-    COM_STMT_EXECUTE,
-    InvalidComStmtExecuteHeader
-);
-
-/// A fully formed `COM_STMT_EXECUTE` command.
-#[derive(Debug, Clone, PartialEq)]
-pub struct ComStmtExecute<'a> {
-    __header: ComStmtExecuteHeader,
-    stmt_id: u32,
-    request: StmtExecuteRequest<'a>,
-}
-
-impl<'a> ComStmtExecute<'a> {
-    pub fn new(stmt_id: u32, request: StmtExecuteRequest<'a>) -> Self {
-        Self {
-            __header: ComStmtExecuteHeader::new(),
-            stmt_id,
-            request,
-        }
-    }
-
-    pub fn stmt_id(&self) -> u32 {
-        self.stmt_id
-    }
-
-    pub fn request(&self) -> &StmtExecuteRequest<'a> {
-        &self.request
-    }
-
-    pub fn params(&self) -> &StmtExecuteParams<'a> {
-        self.request.params()
-    }
-
-    pub fn into_request(self) -> StmtExecuteRequest<'a> {
-        self.request
-    }
-
-    /// Long data packets that must be sent before the command itself.
-    pub fn long_data(&self) -> impl Iterator<Item = ComStmtSendLongData<'_>> + '_ {
-        self.request.params.long_data(self.stmt_id)
-    }
-
     /// Exact number of bytes that [`MySerialize`] writes, including the command byte.
     pub fn serialized_len(&self) -> usize {
-        10 + self.request.params.serialized_len()
+        10 + self.params.serialized_len()
     }
 }
 
@@ -706,9 +637,9 @@ impl MySerialize for ComStmtExecute<'_> {
         buf.reserve(self.serialized_len());
         self.__header.serialize(buf);
         buf.put_u32_le(self.stmt_id);
-        buf.put_u8(self.request.flags.bits());
-        buf.put_u32_le(self.request.iteration_count);
-        self.request.params.serialize(buf);
+        buf.put_u8(self.flags.bits());
+        buf.put_u32_le(self.iteration_count);
+        self.params.serialize(buf);
     }
 }
 
@@ -746,11 +677,9 @@ impl<'de> MyDeserialize<'de> for ComStmtExecute<'de> {
         Ok(Self {
             __header: sbuf.parse_unchecked(())?,
             stmt_id: sbuf.parse_unchecked::<RawInt<LeU32>>(())?.0,
-            request: StmtExecuteRequest {
-                flags: sbuf.parse_unchecked::<Const<CursorType, u8>>(())?.0,
-                iteration_count: sbuf.parse_unchecked::<RawInt<LeU32>>(())?.0,
-                params: deserialize_params(ctx, buf)?,
-            },
+            flags: sbuf.parse_unchecked::<Const<CursorType, u8>>(())?.0,
+            iteration_count: sbuf.parse_unchecked::<RawInt<LeU32>>(())?.0,
+            params: deserialize_params(ctx, buf)?,
         })
     }
 }
@@ -917,27 +846,125 @@ pub(crate) fn eat_param_value<'de>(
     Ok(&start[..consumed])
 }
 
-/// Builder for [`StmtExecuteRequest`].
-#[derive(Debug, Clone)]
-pub struct StmtExecuteRequestBuilder {
-    flags: CursorType,
-    iteration_count: u32,
-    flavor: ServerFlavor,
+/// A parameter that must be sent through `COM_STMT_SEND_LONG_DATA`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LongDataParam<'a> {
+    index: u16,
+    param: StmtParam<'a>,
 }
 
-impl Default for StmtExecuteRequestBuilder {
-    fn default() -> Self {
-        Self::new()
+impl<'a> LongDataParam<'a> {
+    pub fn index(&self) -> u16 {
+        self.index
+    }
+
+    pub fn param(&self) -> &StmtParam<'a> {
+        &self.param
+    }
+
+    pub fn into_param(self) -> StmtParam<'a> {
+        self.param
+    }
+
+    /// Splits the value into chunks of at most `chunk_size` bytes.
+    ///
+    /// An empty value yields one empty chunk: the server has to enter the long data state even
+    /// for an empty value.
+    pub fn chunks(&self, chunk_size: usize) -> impl Iterator<Item = &[u8]> {
+        let data = match self.param.data() {
+            ParamData::Bytes(data) => data.as_ref(),
+            _ => &[],
+        };
+
+        let mut chunks = Vec::new();
+        if data.is_empty() {
+            chunks.push(&[][..]);
+        } else {
+            let chunk_size = chunk_size.max(1);
+            let mut offset = 0;
+            while offset < data.len() {
+                let end = (offset + chunk_size).min(data.len());
+                chunks.push(&data[offset..end]);
+                offset = end;
+            }
+        }
+
+        chunks.into_iter()
     }
 }
 
+/// Type reuse state.
+#[derive(Debug, Clone)]
+enum Reuse {
+    /// Types are sent with the packet.
+    Off,
+    /// `NEW_PARAMS_BOUND = 0`; the type array was never written into the body.
+    ///
+    /// `validated` means every already added parameter was checked against `metadata`.
+    Before {
+        metadata: Option<ParamsMetadata>,
+        validated: bool,
+    },
+    /// `NEW_PARAMS_BOUND = 0`, but the type array is still in the body until `build`.
+    After { metadata: Option<ParamsMetadata> },
+}
+
+/// Builder for [`StmtExecuteRequest`].
+///
+/// Rows are encoded directly into the command body. If a parameter must be sent as long data,
+/// [`StmtExecuteRequestBuilder::add_param`] returns it back: the caller has to send it with
+/// `COM_STMT_SEND_LONG_DATA` before sending the built command.
+#[derive(Debug, Clone)]
+pub struct StmtExecuteRequestBuilder {
+    max_allowed_packet: usize,
+    num_params: u16,
+    flavor: ServerFlavor,
+    body: Vec<u8>,
+    types: Vec<WireType>,
+    reuse: Reuse,
+    long_data: Vec<u16>,
+}
+
 impl StmtExecuteRequestBuilder {
-    pub fn new() -> Self {
-        Self {
-            flags: CursorType::CURSOR_TYPE_NO_CURSOR,
-            iteration_count: 1,
-            flavor: ServerFlavor::MySql,
+    /// Creates a builder for a statement with `num_params` parameters.
+    ///
+    /// `max_allowed_packet` is the limit for the whole command packet, including the command
+    /// byte.
+    pub fn new(max_allowed_packet: usize, num_params: u16) -> Result<Self, StmtExecuteError> {
+        if max_allowed_packet < 10 {
+            return Err(StmtExecuteError::PacketSizeTooSmall {
+                value: max_allowed_packet,
+            });
         }
+
+        let n = usize::from(num_params);
+        let bitmap_len = n.div_ceil(8);
+        let fixed_len = if n == 0 {
+            10
+        } else {
+            // 1 command + 4 stmt_id + 1 flags + 4 iteration_count + bitmap + flag + types.
+            10 + bitmap_len + 1 + 2 * n
+        };
+
+        // The type array is part of the initial layout; `reuse_types` before the first
+        // parameter removes it, so a packet that is too small only with types is still usable.
+        let mut body = vec![0; fixed_len];
+        body[0] = Command::COM_STMT_EXECUTE as u8;
+        body[5] = CursorType::CURSOR_TYPE_NO_CURSOR.bits();
+        body[6..10].copy_from_slice(&1_u32.to_le_bytes());
+        if n > 0 {
+            body[10 + bitmap_len] = 1; // NEW_PARAMS_BOUND
+        }
+
+        Ok(Self {
+            max_allowed_packet,
+            num_params,
+            flavor: ServerFlavor::MySql,
+            body,
+            types: Vec::with_capacity(n),
+            reuse: Reuse::Off,
+            long_data: Vec::new(),
+        })
     }
 
     /// Cursor flags; `CURSOR_TYPE_NO_CURSOR` by default.
@@ -945,7 +972,7 @@ impl StmtExecuteRequestBuilder {
     /// The low-level API accepts any value. Drivers that do not implement `COM_STMT_FETCH`
     /// should reject cursor flags.
     pub fn cursor_type(mut self, flags: CursorType) -> Self {
-        self.flags = flags;
+        self.body[5] = flags.bits();
         self
     }
 
@@ -955,145 +982,266 @@ impl StmtExecuteRequestBuilder {
         self
     }
 
-    /// Builds and validates the plan.
-    ///
-    /// `max_allowed_packet` is the client-side limit for the whole command packet, including the
-    /// command byte.
-    pub fn build<'a, P>(
-        self,
-        params: P,
-        max_allowed_packet: usize,
-    ) -> Result<StmtExecuteRequest<'a>, StmtExecuteError>
-    where
-        P: IntoIterator<Item = StmtParam<'a>>,
-    {
-        self.build_vec(params.into_iter().collect(), max_allowed_packet)
+    /// Long data chunk size for this packet budget.
+    pub fn chunk_size(&self) -> usize {
+        self.max_allowed_packet
+            .min(MAX_PAYLOAD_LEN)
+            .saturating_sub(7)
     }
 
-    /// Non-generic part of [`StmtExecuteRequestBuilder::build`].
-    fn build_vec<'a>(
-        self,
-        params: Vec<StmtParam<'a>>,
-        max_allowed_packet: usize,
-    ) -> Result<StmtExecuteRequest<'a>, StmtExecuteError> {
-        let len = params.len();
+    fn bitmap_len(&self) -> usize {
+        usize::from(self.num_params).div_ceil(8)
+    }
 
-        if len > u16::MAX as usize {
-            return Err(StmtExecuteError::TooManyParams { count: len });
+    fn types_offset(&self) -> usize {
+        10 + self.bitmap_len() + 1
+    }
+
+    fn types_in_body(&self) -> bool {
+        self.num_params > 0 && !matches!(self.reuse, Reuse::Before { .. })
+    }
+
+    /// Switches the request to `NEW_PARAMS_BOUND = 0` after checking parameter types.
+    ///
+    /// Call this before the first [`StmtExecuteRequestBuilder::add_param`] to avoid memmoving
+    /// already encoded values.
+    pub fn reuse_types(&mut self, metadata: &ParamsMetadata) -> Result<(), StmtExecuteError> {
+        self.set_reuse(Some(metadata))
+    }
+
+    /// Switches the request to `NEW_PARAMS_BOUND = 0` without checking parameter types.
+    ///
+    /// The caller guarantees that the server saved types for this statement match the types of the
+    /// added parameters. If they differ, the server decodes values according to its saved types:
+    /// values may be read as a different type, a length-prefixed value may consume the wrong number
+    /// of bytes, and the packet parser can desynchronize, breaking the connection.
+    ///
+    /// Call this before the first [`StmtExecuteRequestBuilder::add_param`] to avoid memmoving
+    /// already encoded values.
+    pub fn reuse_types_unchecked(&mut self) {
+        let _ = self.set_reuse(None);
+    }
+
+    fn set_reuse(&mut self, metadata: Option<&ParamsMetadata>) -> Result<(), StmtExecuteError> {
+        match metadata {
+            Some(metadata) if metadata.len() != usize::from(self.num_params) => {
+                return Err(StmtExecuteError::Metadata(
+                    StmtExecuteMetadataError::ParamCountMismatch {
+                        expected: usize::from(self.num_params),
+                        actual: metadata.len(),
+                    },
+                ));
+            }
+            _ => {}
         }
 
-        if max_allowed_packet < 8 {
-            return Err(StmtExecuteError::PacketSizeTooSmall {
-                value: max_allowed_packet,
-            });
-        }
-
-        let bitmap_len = len.div_ceil(8);
-        // 1 command + 4 stmt_id + 1 flags + 4 iteration_count.
-        let mut fixed_len = 10;
-        if len > 0 {
-            // null bitmap + new_params_bound + type array.
-            fixed_len += bitmap_len + 1 + 2 * len;
-        }
-
-        let mut types = Vec::with_capacity(len);
-        let mut long_data = vec![false; len];
-        let mut inline_lens = vec![0; len];
-
-        for (index, param) in params.iter().enumerate() {
-            param.validate(index)?;
-
-            let wire_type = param.wire_type(self.flavor);
-            types.push(wire_type);
-
-            match param.long_data_policy() {
-                LongDataMode::Always | LongDataMode::External => {
-                    if param.is_raw() {
-                        return Err(StmtExecuteError::RawWithLongData { index });
-                    }
-                    if param.data().is_null() || param.param_type() == Some(ParamType::Null) {
-                        return Err(StmtExecuteError::NullWithLongData { index });
-                    }
-                    if !supports_long_data(wire_type.column_type()) {
-                        return Err(StmtExecuteError::LongDataNotSupported {
-                            index,
-                            ty: param.param_type().unwrap_or(ParamType::Null),
-                        });
-                    }
-                    // `External` is a marker: the value was sent by the user, so a carried value
-                    // would be silently dropped by both the inline section and the chunk iterator.
-                    if param.long_data_policy() == LongDataMode::External
-                        && !matches!(param.data(), ParamData::Bytes(data) if data.is_empty())
-                    {
-                        return Err(StmtExecuteError::ExternalWithData { index });
-                    }
-                    long_data[index] = true;
+        let metadata = metadata.cloned();
+        self.reuse = match &self.reuse {
+            Reuse::Off if self.num_params == 0 || self.types.is_empty() => {
+                if self.num_params > 0 {
+                    let types_offset = self.types_offset();
+                    let bitmap_len = self.bitmap_len();
+                    self.body.truncate(types_offset);
+                    self.body[10 + bitmap_len] = 0;
                 }
-                LongDataMode::Auto | LongDataMode::Never => {}
-            }
-
-            if !long_data[index] && !param.data().is_null() {
-                inline_lens[index] = param.inline_len(wire_type.column_type());
-            }
-        }
-
-        let mut inline_total = inline_lens.iter().sum::<usize>();
-        let mut total = fixed_len.saturating_add(inline_total);
-
-        if total > max_allowed_packet {
-            let mut candidates = (0..len)
-                .filter(|&index| {
-                    !long_data[index]
-                        && !params[index].data().is_null()
-                        && !params[index].is_raw()
-                        && params[index].long_data_policy() == LongDataMode::Auto
-                        && supports_long_data(types[index].column_type())
-                })
-                .collect::<Vec<_>>();
-
-            // Demote the largest values first to keep small ones inline.
-            candidates.sort_by_key(|&index| Reverse(inline_lens[index]));
-
-            for index in candidates {
-                long_data[index] = true;
-                inline_total -= inline_lens[index];
-                total = fixed_len.saturating_add(inline_total);
-
-                if total <= max_allowed_packet {
-                    break;
+                Reuse::Before {
+                    metadata,
+                    validated: true,
                 }
             }
+            Reuse::Off => Reuse::After { metadata },
+            Reuse::Before { .. } => Reuse::Before {
+                metadata,
+                // The already added parameters were checked against the previous metadata.
+                validated: self.types.is_empty(),
+            },
+            Reuse::After { .. } => Reuse::After { metadata },
+        };
+
+        Ok(())
+    }
+
+    /// Adds one parameter.
+    ///
+    /// Returns the parameter back if it must be sent through `COM_STMT_SEND_LONG_DATA` before
+    /// executing the built command. The returned value is also reflected in the command body
+    /// (type and null bitmap), but its inline value is omitted.
+    pub fn add_param<'a>(
+        &mut self,
+        param: StmtParam<'a>,
+    ) -> Result<Option<LongDataParam<'a>>, StmtExecuteError> {
+        let index = self.types.len();
+
+        if index >= usize::from(self.num_params) {
+            return Err(StmtExecuteError::Metadata(
+                StmtExecuteMetadataError::ParamCountMismatch {
+                    expected: usize::from(self.num_params),
+                    actual: index + 1,
+                },
+            ));
         }
 
-        if total > max_allowed_packet {
+        param.validate(index)?;
+
+        let wire_type = param.wire_type(self.flavor);
+
+        match &self.reuse {
+            Reuse::Before {
+                metadata: Some(metadata),
+                ..
+            } if metadata.types().get(index) != Some(&wire_type) => {
+                return Err(StmtExecuteError::Metadata(
+                    StmtExecuteMetadataError::TypeMismatch {
+                        index,
+                        expected: metadata.types()[index],
+                        actual: wire_type,
+                    },
+                ));
+            }
+            _ => {}
+        }
+
+        let mode = param.long_data_policy();
+        let is_null = param.data().is_null() || param.param_type() == Some(ParamType::Null);
+        let is_raw = param.is_raw();
+        let supports_long_data = supports_long_data(wire_type.column_type());
+
+        let mut long_data = false;
+
+        match mode {
+            LongDataMode::Always | LongDataMode::External => {
+                if is_raw {
+                    return Err(StmtExecuteError::RawWithLongData { index });
+                }
+                if is_null {
+                    return Err(StmtExecuteError::NullWithLongData { index });
+                }
+                if !supports_long_data {
+                    return Err(StmtExecuteError::LongDataNotSupported {
+                        index,
+                        ty: param.param_type().unwrap_or(ParamType::Null),
+                    });
+                }
+
+                if mode == LongDataMode::External
+                    && !matches!(param.data(), ParamData::Bytes(data) if data.is_empty())
+                {
+                    return Err(StmtExecuteError::ExternalWithData { index });
+                }
+
+                long_data = true;
+            }
+            LongDataMode::Auto | LongDataMode::Never => {}
+        }
+
+        let inline_len = if is_null {
+            0
+        } else {
+            param.inline_len(wire_type.column_type())
+        };
+
+        if !long_data && !is_null && self.body.len() + inline_len > self.max_allowed_packet {
+            if mode == LongDataMode::Auto && !is_raw && supports_long_data {
+                long_data = true;
+            } else {
+                return Err(StmtExecuteError::PayloadTooLarge {
+                    needed: self.body.len() + inline_len,
+                    limit: self.max_allowed_packet,
+                });
+            }
+        }
+
+        if self.types_in_body() {
+            let types_offset = self.types_offset();
+            self.body[types_offset + 2 * index] = wire_type.column_type() as u8;
+            self.body[types_offset + 2 * index + 1] = wire_type.flags().bits();
+        }
+
+        if is_null {
+            self.body[10 + index / 8] |= 1 << (index % 8);
+        }
+
+        if !long_data && !is_null {
+            param.serialize_value(wire_type.column_type(), &mut self.body);
+        }
+
+        self.types.push(wire_type);
+
+        if long_data {
+            self.long_data.push(index as u16);
+            Ok(Some(LongDataParam {
+                index: index as u16,
+                param,
+            }))
+        } else {
+            if mode == LongDataMode::External {
+                self.long_data.push(index as u16);
+            }
+            Ok(None)
+        }
+    }
+
+    /// Builds the command body and binds it to `stmt_id`.
+    pub fn build(mut self, stmt_id: u32) -> Result<StmtExecuteRequest, StmtExecuteError> {
+        if self.types.len() != usize::from(self.num_params) {
+            return Err(StmtExecuteError::Metadata(
+                StmtExecuteMetadataError::ParamCountMismatch {
+                    expected: usize::from(self.num_params),
+                    actual: self.types.len(),
+                },
+            ));
+        }
+
+        match &self.reuse {
+            Reuse::Off => {}
+            Reuse::Before {
+                metadata,
+                validated,
+            } => match metadata {
+                Some(metadata) if !validated => self.check_types(metadata)?,
+                _ => {}
+            },
+            Reuse::After { metadata } => {
+                if let Some(metadata) = metadata {
+                    self.check_types(metadata)?;
+                }
+                let types_offset = self.types_offset();
+                let bitmap_len = self.bitmap_len();
+                self.body
+                    .drain(types_offset..types_offset + 2 * self.types.len());
+                self.body[10 + bitmap_len] = 0;
+            }
+        }
+
+        if self.body.len() > self.max_allowed_packet {
             return Err(StmtExecuteError::PayloadTooLarge {
-                needed: total,
-                limit: max_allowed_packet,
+                needed: self.body.len(),
+                limit: self.max_allowed_packet,
             });
         }
 
-        let mut bitmap = vec![0; bitmap_len];
-        for (index, param) in params.iter().enumerate() {
-            if param.data().is_null() && param.long_data_policy() != LongDataMode::External {
-                bitmap[index / 8] |= 1 << (index % 8);
-            }
-        }
-
-        let chunk_size = max_allowed_packet.min(MAX_PAYLOAD_LEN) - 7;
+        self.body[1..5].copy_from_slice(&stmt_id.to_le_bytes());
 
         Ok(StmtExecuteRequest {
-            flags: self.flags,
-            iteration_count: self.iteration_count,
-            params: StmtExecuteParams {
-                bitmap,
-                types,
-                params,
-                long_data,
-                new_params_bound: true,
-                chunk_size,
-                inline_len: inline_total,
-            },
+            body: self.body,
+            metadata: ParamsMetadata { types: self.types },
+            long_data: self.long_data,
         })
+    }
+
+    fn check_types(&self, metadata: &ParamsMetadata) -> Result<(), StmtExecuteError> {
+        for (index, (actual, expected)) in self.types.iter().zip(metadata.types()).enumerate() {
+            if actual != expected {
+                return Err(StmtExecuteError::Metadata(
+                    StmtExecuteMetadataError::TypeMismatch {
+                        index,
+                        expected: *expected,
+                        actual: *actual,
+                    },
+                ));
+            }
+        }
+        Ok(())
     }
 }
 
