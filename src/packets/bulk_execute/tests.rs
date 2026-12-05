@@ -6,12 +6,6 @@ fn text(value: &'static str) -> &'static [u8] {
     value.as_bytes()
 }
 
-fn serialize<T: MySerialize>(value: &T) -> Vec<u8> {
-    let mut buf = Vec::new();
-    value.serialize(&mut buf);
-    buf
-}
-
 fn two_rows() -> BulkExecuteRequest {
     let mut builder = BulkExecuteRequestBuilder::new(1024);
     builder
@@ -21,6 +15,14 @@ fn two_rows() -> BulkExecuteRequest {
         .add_row([Param::int(2), Param::null_as(ParamType::VarString)])
         .unwrap();
     builder.build().unwrap()
+}
+
+fn null_rows(row_count: usize) -> Vec<u8> {
+    let mut builder = BulkExecuteRequestBuilder::new(2 * 1024 * 1024);
+    for _ in 0..row_count {
+        builder.add_row([Param::null()]).unwrap();
+    }
+    builder.build().unwrap().into_body(1)
 }
 
 #[test]
@@ -160,23 +162,38 @@ fn build_iter_splits_rows() {
 }
 
 #[test]
-fn deserializes_batch() {
+fn reader_recovers_builder_rows() {
     let bytes = two_rows().into_body(7);
-    let ctx = ComStmtBulkExecuteCtx::new(2);
-    let parsed = ComStmtBulkExecute::deserialize(ctx, &mut ParseBuf(&bytes)).unwrap();
+    let parsed = BulkExecuteRequestReader::new(
+        BulkRequestTypes::Unknown { num_params: 2 },
+        &mut ParseBuf(&bytes),
+    )
+    .unwrap();
 
     assert_eq!(parsed.stmt_id(), 7);
-    assert_eq!(parsed.row_count(), 2);
     assert_eq!(parsed.arity(), 2);
+
+    let mut rows = parsed.rows();
+    let mut first_row = rows.next().unwrap().unwrap();
     assert_eq!(
-        parsed.rows()[0][0].param().unwrap().value().unwrap(),
+        first_row.next().unwrap().param().unwrap().value().unwrap(),
         Value::Int(1)
     );
+    assert!(first_row.next().unwrap().param().is_some());
+    assert!(first_row.next().is_none());
+
+    let mut second_row = rows.next().unwrap().unwrap();
     assert_eq!(
-        parsed.rows()[1][1].param().unwrap().value().unwrap(),
+        second_row.next().unwrap().param().unwrap().value().unwrap(),
+        Value::Int(2)
+    );
+    assert_eq!(
+        second_row.next().unwrap().param().unwrap().value().unwrap(),
         Value::NULL
     );
-    assert_eq!(serialize(&parsed), bytes);
+    assert!(second_row.next().is_none());
+    assert!(rows.next().is_none());
+    assert_eq!(parsed.row_data(), &bytes[11..]);
 }
 
 #[test]
@@ -188,46 +205,55 @@ fn deserializes_batch_without_types() {
     let types = request.types().to_vec();
     let bytes = request.into_body(5);
 
-    let ctx = ComStmtBulkExecuteCtx {
-        types: Some(&types),
-        ..ComStmtBulkExecuteCtx::new(1)
-    };
-    let parsed = ComStmtBulkExecute::deserialize(ctx, &mut ParseBuf(&bytes)).unwrap();
+    let parsed =
+        BulkExecuteRequestReader::new(BulkRequestTypes::Known(&types), &mut ParseBuf(&bytes))
+            .unwrap();
     assert!(
         !parsed
             .flags()
             .contains(StmtBulkExecuteFlags::SEND_TYPES_TO_SERVER)
     );
-    assert_eq!(serialize(&parsed), bytes);
+    assert_eq!(parsed.row_data(), &bytes[7..]);
 }
 
 #[test]
-fn deserialization_errors() {
+fn reader_reports_header_and_deferred_body_errors() {
     let bytes = two_rows().into_body(7);
 
     let mut bad_header = bytes.clone();
     bad_header[0] = Command::COM_STMT_EXECUTE as u8;
     assert!(
-        ComStmtBulkExecute::deserialize(ComStmtBulkExecuteCtx::new(2), &mut ParseBuf(&bad_header))
-            .is_err()
-    );
-
-    assert!(
-        ComStmtBulkExecute::deserialize(
-            ComStmtBulkExecuteCtx::new(2),
-            &mut ParseBuf(&bytes[..bytes.len() - 1])
+        BulkExecuteRequestReader::new(
+            BulkRequestTypes::Unknown { num_params: 2 },
+            &mut ParseBuf(&bad_header),
         )
         .is_err()
     );
+
+    let truncated = &bytes[..bytes.len() - 1];
+    let parsed = BulkExecuteRequestReader::new(
+        BulkRequestTypes::Unknown { num_params: 2 },
+        &mut ParseBuf(truncated),
+    )
+    .unwrap();
+    let mut rows = parsed.rows();
+    assert!(rows.next().unwrap().is_ok());
+    assert_eq!(
+        rows.next().unwrap().unwrap_err().kind(),
+        std::io::ErrorKind::UnexpectedEof
+    );
+    assert!(rows.next().is_none());
 
     let mut bad_indicator = bytes.clone();
     bad_indicator[11] = 0x04;
-    assert!(
-        ComStmtBulkExecute::deserialize(
-            ComStmtBulkExecuteCtx::new(2),
-            &mut ParseBuf(&bad_indicator)
-        )
-        .is_err()
+    let parsed = BulkExecuteRequestReader::new(
+        BulkRequestTypes::Unknown { num_params: 2 },
+        &mut ParseBuf(&bad_indicator),
+    )
+    .unwrap();
+    assert_eq!(
+        parsed.rows().next().unwrap().unwrap_err().kind(),
+        std::io::ErrorKind::InvalidData
     );
 
     let without_types = {
@@ -236,12 +262,127 @@ fn deserialization_errors() {
         builder.build().unwrap().into_body(1)
     };
     assert!(
-        ComStmtBulkExecute::deserialize(
-            ComStmtBulkExecuteCtx::new(1),
-            &mut ParseBuf(&without_types)
+        BulkExecuteRequestReader::new(
+            BulkRequestTypes::Unknown { num_params: 1 },
+            &mut ParseBuf(&without_types),
         )
         .is_err()
     );
+}
+
+#[test]
+fn reader_uses_only_known_slice_length_when_types_are_in_packet() {
+    let request = two_rows();
+    let wire_types = request.types().to_vec();
+    let bytes = request.into_body(7);
+    let supplied_types = [varstring(), varstring()];
+
+    let reader = BulkExecuteRequestReader::new(
+        BulkRequestTypes::Known(&supplied_types),
+        &mut ParseBuf(&bytes),
+    )
+    .unwrap();
+
+    assert_eq!(reader.types(), wire_types);
+}
+
+#[test]
+fn reader_rejects_truncated_type_list_before_seq_allocation() {
+    let num_params = u16::MAX;
+    let bytes = vec![Command::COM_STMT_BULK_EXECUTE as u8, 0, 0, 0, 0, 0x80, 0x00];
+
+    let error = BulkExecuteRequestReader::new(
+        BulkRequestTypes::Unknown { num_params },
+        &mut ParseBuf(&bytes),
+    )
+    .unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::UnexpectedEof);
+}
+
+#[test]
+fn reader_rejects_short_first_row() {
+    let num_params = u16::MAX;
+    let types = vec![varstring(); usize::from(num_params)];
+    let bytes = [Command::COM_STMT_BULK_EXECUTE as u8, 0, 0, 0, 0, 0, 0, 0x01];
+    let error =
+        BulkExecuteRequestReader::new(BulkRequestTypes::Known(&types), &mut ParseBuf(&bytes))
+            .unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::UnexpectedEof);
+}
+
+#[test]
+fn reader_iterates_large_batch_without_materializing() {
+    let row_count = 1_000_000;
+    let bytes = null_rows(row_count);
+    let parsed = BulkExecuteRequestReader::new(
+        BulkRequestTypes::Unknown { num_params: 1 },
+        &mut ParseBuf(&bytes),
+    )
+    .unwrap();
+
+    assert_eq!(parsed.stmt_id(), 1);
+    assert_eq!(parsed.arity(), 1);
+    assert_eq!(parsed.row_data().len(), row_count);
+    assert_eq!(parsed.row_data().as_ptr(), bytes[9..].as_ptr());
+
+    let mut parsed_rows = 0;
+    for row in parsed.rows() {
+        let mut parsed_cells = 0;
+        for cell in row.unwrap() {
+            assert_eq!(cell.indicator(), MariadbBulkIndicator::BULK_INDICATOR_NULL);
+            parsed_cells += 1;
+        }
+        assert_eq!(parsed_cells, 1);
+        parsed_rows += 1;
+    }
+    assert_eq!(parsed_rows, row_count);
+}
+
+#[test]
+fn reader_borrows_context_types_when_the_packet_omits_them() {
+    let mut builder = BulkExecuteRequestBuilder::new(1024).with_types(false);
+    builder.add_row([Param::int(5)]).unwrap();
+    let request = builder.build().unwrap();
+    let types = request.types().to_vec();
+    let bytes = request.into_body(7);
+
+    let parsed =
+        BulkExecuteRequestReader::new(BulkRequestTypes::Known(&types), &mut ParseBuf(&bytes))
+            .unwrap();
+
+    assert_eq!(parsed.types(), types);
+    assert_eq!(parsed.row_data(), &bytes[7..]);
+    let mut rows = parsed.rows();
+    assert_eq!(
+        rows.next()
+            .unwrap()
+            .unwrap()
+            .next()
+            .unwrap()
+            .param()
+            .unwrap()
+            .value()
+            .unwrap(),
+        Value::Int(5)
+    );
+    assert!(rows.next().is_none());
+}
+
+#[test]
+fn reader_reports_body_errors_during_iteration() {
+    let mut bytes = two_rows().into_body(7);
+    bytes[11] = 0x04;
+
+    let parsed = BulkExecuteRequestReader::new(
+        BulkRequestTypes::Unknown { num_params: 2 },
+        &mut ParseBuf(&bytes),
+    )
+    .unwrap();
+    let mut rows = parsed.rows();
+
+    let error = rows.next().unwrap().unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+    assert!(rows.next().is_none());
 }
 
 #[test]
@@ -355,9 +496,9 @@ fn rejects_rowless_batch_on_deserialize() {
     // Header (7 bytes) and types (2 bytes per column) without rows.
     let header_and_types = &bytes[..11];
     assert!(
-        ComStmtBulkExecute::deserialize(
-            ComStmtBulkExecuteCtx::new(2),
-            &mut ParseBuf(header_and_types)
+        BulkExecuteRequestReader::new(
+            BulkRequestTypes::Unknown { num_params: 2 },
+            &mut ParseBuf(header_and_types),
         )
         .is_err()
     );
@@ -396,14 +537,16 @@ fn serializes_default_and_ignore() {
     // Header (7) and types (3 * 2), then indicators: NONE + value, DEFAULT, IGNORE.
     assert_eq!(&bytes[7..13], &[0x08, 0x00, 0xfd, 0x00, 0xfd, 0x00]);
     assert_eq!(&bytes[13..], &[0x00, 1, 0, 0, 0, 0, 0, 0, 0, 0x02, 0x03]);
-    let parsed =
-        ComStmtBulkExecute::deserialize(ComStmtBulkExecuteCtx::new(3), &mut ParseBuf(&bytes))
-            .unwrap();
-    assert_eq!(parsed.serialized_len(), bytes.len());
+    let parsed = BulkExecuteRequestReader::new(
+        BulkRequestTypes::Unknown { num_params: 3 },
+        &mut ParseBuf(&bytes),
+    )
+    .unwrap();
+    assert_eq!(parsed.row_data(), &bytes[13..]);
 }
 
 #[test]
-fn deserializes_default_and_ignore() {
+fn reader_recovers_default_and_ignore_cells() {
     let mut builder = BulkExecuteRequestBuilder::new(1024);
     builder
         .add_row([
@@ -414,25 +557,35 @@ fn deserializes_default_and_ignore() {
         .unwrap();
 
     let bytes = builder.build().unwrap().into_body(7);
-    let parsed =
-        ComStmtBulkExecute::deserialize(ComStmtBulkExecuteCtx::new(3), &mut ParseBuf(&bytes))
-            .unwrap();
+    let parsed = BulkExecuteRequestReader::new(
+        BulkRequestTypes::Unknown { num_params: 3 },
+        &mut ParseBuf(&bytes),
+    )
+    .unwrap();
 
-    assert_eq!(serialize(&parsed), bytes);
+    assert_eq!(parsed.row_data(), &bytes[13..]);
+    let mut rows = parsed.rows();
+    let mut cells = rows.next().unwrap().unwrap();
     assert_eq!(
-        parsed.rows()[0][1],
+        cells.next().unwrap().param().unwrap().value().unwrap(),
+        Value::Int(1)
+    );
+    assert_eq!(
+        cells.next().unwrap(),
         BulkParam::Default(ParamKind::Raw(WireType::new(
             ColumnType::MYSQL_TYPE_VAR_STRING,
             StmtExecuteParamFlags::empty()
         )))
     );
     assert_eq!(
-        parsed.rows()[0][2],
+        cells.next().unwrap(),
         BulkParam::Ignore(ParamKind::Raw(WireType::new(
             ColumnType::MYSQL_TYPE_VAR_STRING,
             StmtExecuteParamFlags::empty()
         )))
     );
+    assert!(cells.next().is_none());
+    assert!(rows.next().is_none());
 }
 
 #[test]
@@ -453,13 +606,6 @@ fn bulk_param_from_value() {
     );
 }
 
-fn longlong() -> WireType {
-    WireType::new(
-        ColumnType::MYSQL_TYPE_LONGLONG,
-        StmtExecuteParamFlags::empty(),
-    )
-}
-
 fn varstring() -> WireType {
     WireType::new(
         ColumnType::MYSQL_TYPE_VAR_STRING,
@@ -468,151 +614,37 @@ fn varstring() -> WireType {
 }
 
 #[test]
-fn constructor_builds_valid_command() {
-    let types = vec![longlong(), varstring()];
-    let rows = vec![vec![
-        BulkParam::from(Param::int(1)),
-        BulkParam::from(Param::null_as(ParamType::VarString)),
-    ]];
-
-    let command =
-        ComStmtBulkExecute::new(1, StmtBulkExecuteFlags::SEND_TYPES_TO_SERVER, types, rows)
-            .unwrap();
-    let bytes = serialize(&command);
-
-    assert_eq!(command.serialized_len(), bytes.len());
-    assert_eq!(&bytes[..7], &[0xfa, 1, 0, 0, 0, 0x80, 0x00]);
-    assert_eq!(&bytes[7..11], &[0x08, 0x00, 0xfd, 0x00]);
-    assert_eq!(&bytes[11..], &[0x00, 1, 0, 0, 0, 0, 0, 0, 0, 0x01]);
-}
-
-#[test]
-fn constructor_allows_null_with_any_type() {
-    let command = ComStmtBulkExecute::new(
-        1,
-        StmtBulkExecuteFlags::SEND_TYPES_TO_SERVER,
-        vec![varstring()],
-        vec![vec![BulkParam::from(Param::null())]],
-    )
-    .unwrap();
-
-    assert_eq!(&serialize(&command)[9..], &[0x01]);
-}
-
-#[test]
-fn constructor_rejects_invalid_types_and_rows() {
-    let flags = StmtBulkExecuteFlags::SEND_TYPES_TO_SERVER;
-    let one_row = vec![vec![BulkParam::from(Param::int(1))]];
+fn builder_rejects_too_many_parameters() {
+    let mut builder = BulkExecuteRequestBuilder::new(1024 * 1024);
+    let params = vec![Param::null(); usize::from(u16::MAX) + 1];
 
     assert_eq!(
-        ComStmtBulkExecute::new(1, flags, Vec::new(), one_row.clone()).unwrap_err(),
-        BulkExecuteError::NoParams
-    );
-
-    let too_many = vec![longlong(); usize::from(u16::MAX) + 1];
-    assert_eq!(
-        ComStmtBulkExecute::new(1, flags, too_many, Vec::new()).unwrap_err(),
+        builder.add_row(params).unwrap_err(),
         BulkExecuteError::TooManyParams {
             count: usize::from(u16::MAX) + 1
         }
     );
-
-    assert_eq!(
-        ComStmtBulkExecute::new(1, flags, vec![longlong()], Vec::new()).unwrap_err(),
-        BulkExecuteError::NoRows
-    );
-
-    assert_eq!(
-        ComStmtBulkExecute::new(1, flags, vec![longlong(), varstring()], one_row.clone())
-            .unwrap_err(),
-        BulkExecuteError::RowArity {
-            row: 0,
-            expected: 2,
-            actual: 1
-        }
-    );
-
-    assert_eq!(
-        ComStmtBulkExecute::new(1, flags, vec![varstring()], one_row).unwrap_err(),
-        BulkExecuteError::CellTypeMismatch {
-            row: 0,
-            column: 0,
-            expected: varstring(),
-            actual: longlong(),
-        }
-    );
-
-    assert_eq!(
-        ComStmtBulkExecute::new(
-            1,
-            flags,
-            vec![varstring()],
-            vec![vec![BulkParam::default_as(ParamType::LongLong)]],
-        )
-        .unwrap_err(),
-        BulkExecuteError::CellTypeMismatch {
-            row: 0,
-            column: 0,
-            expected: varstring(),
-            actual: longlong(),
-        }
-    );
 }
 
 #[test]
-fn constructor_validates_raw_values() {
+fn builder_validates_raw_values() {
     let long = WireType::new(ColumnType::MYSQL_TYPE_LONG, StmtExecuteParamFlags::empty());
+    let mut builder = BulkExecuteRequestBuilder::new(1024);
 
-    let raw = Param::raw(long, vec![1, 2]);
     assert_eq!(
-        ComStmtBulkExecute::new(
-            1,
-            StmtBulkExecuteFlags::SEND_TYPES_TO_SERVER,
-            vec![long],
-            vec![vec![BulkParam::from(raw)]],
-        )
-        .unwrap_err(),
+        builder.add_row([Param::raw(long, vec![1, 2])]).unwrap_err(),
+        BulkExecuteError::InvalidRawValue { row: 0, column: 0 }
+    );
+    assert_eq!(
+        builder
+            .add_row([Param::raw(long, vec![1, 0, 0, 0, 0])])
+            .unwrap_err(),
         BulkExecuteError::InvalidRawValue { row: 0, column: 0 }
     );
 
-    let raw = Param::raw(long, vec![1, 0, 0, 0, 0]);
-    assert_eq!(
-        ComStmtBulkExecute::new(
-            1,
-            StmtBulkExecuteFlags::SEND_TYPES_TO_SERVER,
-            vec![long],
-            vec![vec![BulkParam::from(raw)]],
-        )
-        .unwrap_err(),
-        BulkExecuteError::InvalidRawValue { row: 0, column: 0 }
-    );
-
-    let raw = Param::raw(long, vec![1, 0, 0, 0]);
-    ComStmtBulkExecute::new(
-        1,
-        StmtBulkExecuteFlags::SEND_TYPES_TO_SERVER,
-        vec![long],
-        vec![vec![BulkParam::from(raw)]],
-    )
-    .unwrap();
-}
-
-#[test]
-fn parsed_command_can_be_rebuilt_with_constructor() {
-    let bytes = two_rows().into_body(7);
-    let parsed =
-        ComStmtBulkExecute::deserialize(ComStmtBulkExecuteCtx::new(2), &mut ParseBuf(&bytes))
-            .unwrap();
-
-    let rebuilt = ComStmtBulkExecute::new(
-        parsed.stmt_id(),
-        parsed.flags(),
-        parsed.types().to_vec(),
-        parsed.rows().to_vec(),
-    )
-    .unwrap();
-
-    assert_eq!(serialize(&rebuilt), bytes);
+    builder
+        .add_row([Param::raw(long, vec![1, 0, 0, 0])])
+        .unwrap();
 }
 
 #[test]

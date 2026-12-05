@@ -12,7 +12,7 @@
 //! given per column and are shared by all rows of a batch, so all rows must have the same arity
 //! and the same [`ColumnType`] per column.
 
-use std::{io, mem};
+use std::{borrow::Cow, io, mem};
 
 use bytes::BufMut;
 
@@ -28,7 +28,7 @@ use crate::{
         unexpected_buf_eof,
     },
     param::{Param, ParamData, ParamKind, ServerFlavor},
-    proto::{MyDeserialize, MySerialize},
+    proto::MySerialize,
     value::Value,
 };
 
@@ -186,9 +186,8 @@ impl From<Value> for BulkParam<'static> {
 /// A ready-to-send `COM_STMT_BULK_EXECUTE` payload.
 ///
 /// Produced by [`BulkExecuteRequestBuilder`]; rows are already encoded, so this type is only
-/// used to bind the statement id and to obtain the command body. Use
-/// [`BulkExecuteRequest::into_body`] for that. For a structural representation of the packet
-/// (parsing and re-serialization), see [`ComStmtBulkExecute`].
+/// used to bind the statement id and to obtain the command body using
+/// [`BulkExecuteRequest::into_body`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct BulkExecuteRequest {
     body: Vec<u8>,
@@ -223,164 +222,36 @@ impl BulkExecuteRequest {
     }
 }
 
-/// Structural representation of a `COM_STMT_BULK_EXECUTE` packet.
-#[derive(Debug, Clone, PartialEq)]
-pub struct ComStmtBulkExecute<'a> {
-    __header: ComStmtBulkExecuteHeader,
-    stmt_id: u32,
-    flags: StmtBulkExecuteFlags,
-    types: Vec<WireType>,
-    rows: Vec<Vec<BulkParam<'a>>>,
+/// Type information supplied to [`BulkExecuteRequestReader::new`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BulkRequestTypes<'a> {
+    /// Use when types are not yet known.
+    ///
+    /// If `SEND_TYPES_TO_SERVER` is unset, the reader errors
+    /// with [`BulkExecuteError::MissingTypes`].
+    Unknown { num_params: u16 },
+
+    /// Use when types are known.
+    ///
+    /// If `SEND_TYPES_TO_SERVER` is set, the types given here are ignored.
+    Known(&'a [WireType]),
 }
 
-impl<'a> ComStmtBulkExecute<'a> {
-    /// Builds a command with explicitly given column types and rows.
+/// Lazy `COM_STMT_BULK_EXECUTE` reader.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BulkExecuteRequestReader<'a> {
+    stmt_id: u32,
+    flags: StmtBulkExecuteFlags,
+    types: Cow<'a, [WireType]>,
+    row_data: &'a [u8],
+}
+
+impl<'a> BulkExecuteRequestReader<'a> {
+    /// Parses the packet header and returns a new reader.
     ///
-    /// Returns an error if the rows cannot be encoded with `types`: empty `types`, empty `rows`,
-    /// rows with different arity, cells whose wire type differs from the column type, or raw
-    /// values that are not a valid encoding for the column type. `NULL` cells are exempt from
-    /// the type check: they are sent with the `NULL` indicator and no value.
-    pub fn new(
-        stmt_id: u32,
-        flags: StmtBulkExecuteFlags,
-        types: Vec<WireType>,
-        rows: Vec<Vec<BulkParam<'a>>>,
-    ) -> Result<Self, BulkExecuteError> {
-        Self::validate(&types, &rows)?;
-
-        Ok(Self {
-            __header: ComStmtBulkExecuteHeader::new(),
-            stmt_id,
-            flags,
-            types,
-            rows,
-        })
-    }
-
-    fn validate(types: &[WireType], rows: &[Vec<BulkParam<'a>>]) -> Result<(), BulkExecuteError> {
-        if types.is_empty() {
-            return Err(BulkExecuteError::NoParams);
-        }
-
-        if types.len() > usize::from(u16::MAX) {
-            return Err(BulkExecuteError::TooManyParams { count: types.len() });
-        }
-
-        if rows.is_empty() {
-            return Err(BulkExecuteError::NoRows);
-        }
-
-        for (row_index, row) in rows.iter().enumerate() {
-            if row.len() != types.len() {
-                return Err(BulkExecuteError::RowArity {
-                    row: row_index,
-                    expected: types.len(),
-                    actual: row.len(),
-                });
-            }
-
-            for (column, (param, &wire_type)) in row.iter().zip(types).enumerate() {
-                Self::validate_cell(row_index, column, param, wire_type)?;
-            }
-        }
-
-        Ok(())
-    }
-
-    fn validate_cell(
-        row: usize,
-        column: usize,
-        param: &BulkParam<'a>,
-        wire_type: WireType,
-    ) -> Result<(), BulkExecuteError> {
-        let mismatch = |actual| BulkExecuteError::CellTypeMismatch {
-            row,
-            column,
-            expected: wire_type,
-            actual,
-        };
-
-        match param {
-            BulkParam::Value(value) => {
-                // NULL has no payload, so its own type does not matter.
-                if value.data().is_null() {
-                    return Ok(());
-                }
-
-                let actual = value.wire_type(ServerFlavor::MariaDb);
-                if actual != wire_type {
-                    return Err(mismatch(actual));
-                }
-
-                if value.is_raw() {
-                    let ParamData::Bytes(data) = value.data() else {
-                        return Ok(());
-                    };
-
-                    let mut buf = ParseBuf(data);
-                    if eat_param_value(wire_type.column_type(), &mut buf).is_err()
-                        || !buf.is_empty()
-                    {
-                        return Err(BulkExecuteError::InvalidRawValue { row, column });
-                    }
-                }
-
-                Ok(())
-            }
-            BulkParam::Default(kind) | BulkParam::Ignore(kind) => {
-                let actual = kind.wire_type(ServerFlavor::MariaDb);
-                if actual != wire_type {
-                    return Err(mismatch(actual));
-                }
-
-                Ok(())
-            }
-        }
-    }
-
-    /// Sets the statement id.
-    pub fn set_stmt_id(&mut self, stmt_id: u32) {
-        self.stmt_id = stmt_id;
-    }
-
-    /// Sets protocol flags.
-    pub fn set_flags(&mut self, flags: StmtBulkExecuteFlags) {
-        self.flags = flags;
-    }
-
-    /// Replaces column types.
-    ///
-    /// Rows must still match the new types; on error `self` is left unchanged.
-    pub fn set_types(&mut self, types: Vec<WireType>) -> Result<(), BulkExecuteError> {
-        Self::validate(&types, &self.rows)?;
-        self.types = types;
-
-        Ok(())
-    }
-
-    /// Replaces rows.
-    ///
-    /// Rows must match the current column types; on error `self` is left unchanged.
-    pub fn set_rows(&mut self, rows: Vec<Vec<BulkParam<'a>>>) -> Result<(), BulkExecuteError> {
-        Self::validate(&self.types, &rows)?;
-        self.rows = rows;
-
-        Ok(())
-    }
-
-    /// Replaces column types and rows atomically.
-    ///
-    /// On error `self` is left unchanged.
-    pub fn set_types_and_rows(
-        &mut self,
-        types: Vec<WireType>,
-        rows: Vec<Vec<BulkParam<'a>>>,
-    ) -> Result<(), BulkExecuteError> {
-        Self::validate(&types, &rows)?;
-        self.types = types;
-        self.rows = rows;
-
-        Ok(())
+    /// Gives no guaranties on the validity of the row section.
+    pub fn new(types: BulkRequestTypes<'a>, buf: &mut ParseBuf<'a>) -> io::Result<Self> {
+        read_bulk_execute_request(types, buf)
     }
 
     pub fn stmt_id(&self) -> u32 {
@@ -391,17 +262,10 @@ impl<'a> ComStmtBulkExecute<'a> {
         self.flags
     }
 
-    /// Wire types of the columns.
+    /// Wire types of the columns. Types sent in the packet are parsed into a bounded vector;
+    /// otherwise this borrows the slice supplied in [`BulkRequestTypes::Known`].
     pub fn types(&self) -> &[WireType] {
         &self.types
-    }
-
-    pub fn rows(&self) -> &[Vec<BulkParam<'a>>] {
-        &self.rows
-    }
-
-    pub fn row_count(&self) -> usize {
-        self.rows.len()
     }
 
     /// Number of parameters per row.
@@ -409,169 +273,202 @@ impl<'a> ComStmtBulkExecute<'a> {
         self.types.len()
     }
 
-    /// Exact number of bytes that [`MySerialize`] writes.
-    pub fn serialized_len(&self) -> usize {
-        let mut len = 7;
-
-        if self
-            .flags
-            .contains(StmtBulkExecuteFlags::SEND_TYPES_TO_SERVER)
-        {
-            len += 2 * self.types.len();
-        }
-
-        for row in &self.rows {
-            for (param, wire_type) in row.iter().zip(&self.types) {
-                len += 1 + param.inline_len(wire_type.column_type());
-            }
-        }
-
-        len
+    /// Encoded row section retained from the original packet.
+    pub fn row_data(&self) -> &'a [u8] {
+        self.row_data
     }
-}
 
-impl MySerialize for ComStmtBulkExecute<'_> {
-    fn serialize(&self, buf: &mut Vec<u8>) {
-        buf.reserve(self.serialized_len());
-        self.__header.serialize(buf);
-        buf.put_u32_le(self.stmt_id);
-        buf.put_u16_le(self.flags.bits());
-
-        if self
-            .flags
-            .contains(StmtBulkExecuteFlags::SEND_TYPES_TO_SERVER)
-        {
-            Seq::<WireType, Unknown>::new(self.types.as_slice()).serialize(buf);
-        }
-
-        for row in &self.rows {
-            for (param, wire_type) in row.iter().zip(&self.types) {
-                buf.put_u8(param.indicator().into());
-                match param {
-                    BulkParam::Value(value) if !value.data().is_null() => {
-                        value.serialize_value(wire_type.column_type(), buf);
-                    }
-                    _ => {}
-                }
-            }
+    /// Iterates through rows.
+    ///
+    /// Row boundaries are found while scanning the encoded cells. Malformed row data is reported
+    /// as an error item, after which the iterator stops.
+    pub fn rows(&self) -> BulkExecuteRows<'a, '_> {
+        BulkExecuteRows {
+            types: &self.types,
+            remaining: self.row_data,
+            row_index: 0,
+            failed: false,
         }
     }
 }
 
-/// Context for [`ComStmtBulkExecute`] deserialization.
+/// Iterator over the rows of a [`BulkExecuteRequestReader`].
 ///
-/// The packet does not carry the statement arity, and it omits the parameter types when
-/// `SEND_TYPES_TO_SERVER` is not set.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct ComStmtBulkExecuteCtx<'a> {
-    /// Number of parameters per row (the statement arity).
-    pub num_params: u16,
-    /// Types used when `SEND_TYPES_TO_SERVER` is not set; ignored otherwise.
-    pub types: Option<&'a [WireType]>,
+/// This iterator validates the row data.
+#[derive(Debug, Clone)]
+pub struct BulkExecuteRows<'data, 'types> {
+    types: &'types [WireType],
+    remaining: &'data [u8],
+    row_index: usize,
+    failed: bool,
 }
 
-impl<'a> ComStmtBulkExecuteCtx<'a> {
-    pub fn new(num_params: u16) -> Self {
-        Self {
-            num_params,
-            ..Default::default()
+impl<'data, 'types> Iterator for BulkExecuteRows<'data, 'types> {
+    type Item = io::Result<BulkExecuteRow<'data, 'types>>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.failed || self.remaining.is_empty() {
+            return None;
         }
+
+        let row_index = self.row_index;
+        let row_bytes = self.remaining;
+        let mut buf = ParseBuf(row_bytes);
+
+        for (column, &wire_type) in self.types.iter().enumerate() {
+            if let Err(err) = parse_bulk_param(wire_type, &mut buf, row_index, column) {
+                self.failed = true;
+                return Some(Err(err));
+            }
+        }
+
+        let consumed = row_bytes.len() - buf.len();
+        let (row_data, remaining) = row_bytes.split_at(consumed);
+        self.remaining = remaining;
+        self.row_index += 1;
+
+        Some(Ok(BulkExecuteRow {
+            types: self.types,
+            buf: ParseBuf(row_data),
+            row_index,
+            column: 0,
+        }))
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let max_rows = self.remaining.len().div_ceil(self.types.len());
+        (0, Some(max_rows))
     }
 }
 
-impl<'de> MyDeserialize<'de> for ComStmtBulkExecute<'de> {
-    const SIZE: Option<usize> = None;
-    type Ctx = ComStmtBulkExecuteCtx<'de>;
+impl std::iter::FusedIterator for BulkExecuteRows<'_, '_> {}
 
-    fn deserialize(ctx: Self::Ctx, buf: &mut ParseBuf<'de>) -> io::Result<Self> {
-        let mut sbuf: ParseBuf<'_> = buf.parse(7)?;
+/// Iterator over the cells of a bulk-execute row.
+#[derive(Debug, Clone)]
+pub struct BulkExecuteRow<'data, 'types> {
+    types: &'types [WireType],
+    buf: ParseBuf<'data>,
+    row_index: usize,
+    column: usize,
+}
 
-        let __header = sbuf.parse_unchecked(())?;
-        let stmt_id = sbuf.parse_unchecked::<RawInt<LeU32>>(())?.0;
-        let flags = sbuf
-            .parse_unchecked::<Const<StmtBulkExecuteFlags, LeU16>>(())?
-            .0;
+impl<'data> Iterator for BulkExecuteRow<'data, '_> {
+    type Item = BulkParam<'data>;
 
-        let num_params = usize::from(ctx.num_params);
-
-        if num_params == 0 {
-            return Err(bulk_error(BulkExecuteError::NoParams));
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.column == self.types.len() {
+            return None;
         }
 
-        let types = if flags.contains(StmtBulkExecuteFlags::SEND_TYPES_TO_SERVER) {
+        let column = self.column;
+        self.column += 1;
+        Some(
+            parse_bulk_param(self.types[column], &mut self.buf, self.row_index, column)
+                .expect("BulkExecuteRows validated the row before yielding it"),
+        )
+    }
+}
+
+impl std::iter::FusedIterator for BulkExecuteRow<'_, '_> {}
+
+fn read_bulk_execute_request<'de>(
+    type_info: BulkRequestTypes<'de>,
+    buf: &mut ParseBuf<'de>,
+) -> io::Result<BulkExecuteRequestReader<'de>> {
+    let mut sbuf: ParseBuf<'_> = buf.parse(7)?;
+
+    sbuf.parse_unchecked::<ComStmtBulkExecuteHeader>(())?;
+    let stmt_id = sbuf.parse_unchecked::<RawInt<LeU32>>(())?.0;
+    let flags = sbuf
+        .parse_unchecked::<Const<StmtBulkExecuteFlags, LeU16>>(())?
+        .0;
+    let num_params = match &type_info {
+        BulkRequestTypes::Unknown { num_params } => usize::from(*num_params),
+        BulkRequestTypes::Known(types) => types.len(),
+    };
+
+    if num_params == 0 {
+        return Err(bulk_error(BulkExecuteError::NoParams));
+    }
+    if num_params > usize::from(u16::MAX) {
+        return Err(bulk_error(BulkExecuteError::TooManyParams {
+            count: num_params,
+        }));
+    }
+
+    let types = if flags.contains(StmtBulkExecuteFlags::SEND_TYPES_TO_SERVER) {
+        let min_types_bytes = num_params.checked_mul(2).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "the pointer width on your platform is to small to parse this MySql packet ¯\\_(ツ)_/¯",
+            )
+        })?;
+        if buf.len() < min_types_bytes {
+            return Err(unexpected_buf_eof());
+        }
+
+        Cow::Owned(
             buf.parse::<Seq<WireType, Unknown>>(num_params)?
                 .0
-                .into_owned()
-        } else {
-            let types = ctx
-                .types
-                .ok_or_else(|| bulk_error(BulkExecuteError::MissingTypes))?;
-
-            if types.len() != num_params {
-                return Err(bulk_error(BulkExecuteError::TypesCountMismatch {
-                    expected: num_params,
-                    actual: types.len(),
-                }));
+                .into_owned(),
+        )
+    } else {
+        match type_info {
+            BulkRequestTypes::Known(types) => Cow::Borrowed(types),
+            BulkRequestTypes::Unknown { .. } => {
+                return Err(bulk_error(BulkExecuteError::MissingTypes));
             }
-
-            types.to_vec()
-        };
-
-        let mut rows = Vec::new();
-
-        while !buf.is_empty() {
-            let mut row = Vec::with_capacity(num_params);
-
-            for (column, &wire_type) in types.iter().enumerate() {
-                let indicator_byte = buf.checked_eat_u8().ok_or_else(unexpected_buf_eof)?;
-                let indicator = MariadbBulkIndicator::try_from(indicator_byte).map_err(|_| {
-                    bulk_error(BulkExecuteError::UnknownIndicator {
-                        indicator: indicator_byte,
-                    })
-                })?;
-
-                let param = match indicator {
-                    MariadbBulkIndicator::BULK_INDICATOR_NONE => {
-                        let raw = eat_param_value(wire_type.column_type(), buf).map_err(|err| {
-                            if err.kind() == io::ErrorKind::InvalidData {
-                                bulk_error(BulkExecuteError::InvalidRawValue {
-                                    row: rows.len(),
-                                    column,
-                                })
-                            } else {
-                                err
-                            }
-                        })?;
-                        BulkParam::Value(Param::raw(wire_type, raw))
-                    }
-                    MariadbBulkIndicator::BULK_INDICATOR_NULL => {
-                        BulkParam::Value(Param::raw_null(wire_type))
-                    }
-                    MariadbBulkIndicator::BULK_INDICATOR_DEFAULT => {
-                        BulkParam::Default(ParamKind::Raw(wire_type))
-                    }
-                    MariadbBulkIndicator::BULK_INDICATOR_IGNORE => {
-                        BulkParam::Ignore(ParamKind::Raw(wire_type))
-                    }
-                };
-
-                row.push(param);
-            }
-
-            rows.push(row);
         }
+    };
 
-        if rows.is_empty() {
-            return Err(bulk_error(BulkExecuteError::NoRows));
-        }
+    if buf.is_empty() {
+        return Err(bulk_error(BulkExecuteError::NoRows));
+    }
+    if buf.len() < num_params {
+        return Err(unexpected_buf_eof());
+    }
 
-        Ok(Self {
-            __header,
-            stmt_id,
-            flags,
-            types,
-            rows,
+    Ok(BulkExecuteRequestReader {
+        stmt_id,
+        flags,
+        types,
+        row_data: buf.eat_all(),
+    })
+}
+
+fn parse_bulk_param<'de>(
+    wire_type: WireType,
+    buf: &mut ParseBuf<'de>,
+    row: usize,
+    column: usize,
+) -> io::Result<BulkParam<'de>> {
+    let indicator_byte = buf.checked_eat_u8().ok_or_else(unexpected_buf_eof)?;
+    let indicator = MariadbBulkIndicator::try_from(indicator_byte).map_err(|_| {
+        bulk_error(BulkExecuteError::UnknownIndicator {
+            indicator: indicator_byte,
         })
+    })?;
+
+    match indicator {
+        MariadbBulkIndicator::BULK_INDICATOR_NONE => {
+            let raw = eat_param_value(wire_type.column_type(), buf).map_err(|err| {
+                if err.kind() == io::ErrorKind::InvalidData {
+                    bulk_error(BulkExecuteError::InvalidRawValue { row, column })
+                } else {
+                    err
+                }
+            })?;
+            Ok(BulkParam::Value(Param::raw(wire_type, raw)))
+        }
+        MariadbBulkIndicator::BULK_INDICATOR_NULL => {
+            Ok(BulkParam::Value(Param::raw_null(wire_type)))
+        }
+        MariadbBulkIndicator::BULK_INDICATOR_DEFAULT => {
+            Ok(BulkParam::Default(ParamKind::Raw(wire_type)))
+        }
+        MariadbBulkIndicator::BULK_INDICATOR_IGNORE => {
+            Ok(BulkParam::Ignore(ParamKind::Raw(wire_type)))
+        }
     }
 }
 
@@ -686,6 +583,12 @@ impl BulkExecuteRequestBuilder {
             return Err(BulkExecuteError::EmptyRow);
         }
 
+        if params.len() > usize::from(u16::MAX) {
+            return Err(BulkExecuteError::TooManyParams {
+                count: params.len(),
+            });
+        }
+
         if !self.types.is_empty() && self.types.len() != params.len() {
             return Err(BulkExecuteError::RowArity {
                 row: self.row_count,
@@ -706,6 +609,26 @@ impl BulkExecuteRequestBuilder {
                     column,
                     expected: *expected,
                     actual: *actual,
+                });
+            }
+        }
+
+        for (column, (param, wire_type)) in params.iter().zip(&types).enumerate() {
+            let BulkParam::Value(value) = param else {
+                continue;
+            };
+            if value.data().is_null() || !value.is_raw() {
+                continue;
+            }
+
+            let ParamData::Bytes(data) = value.data() else {
+                continue;
+            };
+            let mut raw = ParseBuf(data);
+            if eat_param_value(wire_type.column_type(), &mut raw).is_err() || !raw.is_empty() {
+                return Err(BulkExecuteError::InvalidRawValue {
+                    row: self.row_count,
+                    column,
                 });
             }
         }

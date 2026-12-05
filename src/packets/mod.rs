@@ -104,8 +104,8 @@ pub mod session_state_change;
 mod stmt_execute;
 
 pub use self::bulk_execute::{
-    BulkExecuteError, BulkExecuteRequest, BulkExecuteRequestBuilder, BulkParam, ComStmtBulkExecute,
-    ComStmtBulkExecuteCtx,
+    BulkExecuteError, BulkExecuteRequest, BulkExecuteRequestBuilder, BulkExecuteRequestReader,
+    BulkExecuteRow, BulkExecuteRows, BulkParam, BulkRequestTypes,
 };
 
 pub use self::stmt_execute::{
