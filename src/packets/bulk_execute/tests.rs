@@ -203,6 +203,23 @@ fn rejects_row_larger_than_packet() {
 }
 
 #[test]
+fn rejects_packet_of_exact_max_allowed_packet() {
+    // Header (7) + types (2) + one int row (9) make an 18-byte command.
+    let mut builder = bulk_builder(18, 1);
+    assert_eq!(
+        builder.add_row([Param::int(1)]).unwrap_err(),
+        BulkExecuteError::RowTooLarge {
+            needed: 18,
+            limit: 18
+        }
+    );
+
+    let mut builder = bulk_builder(19, 1);
+    assert_eq!(builder.add_row([Param::int(1)]).unwrap(), None);
+    assert_eq!(builder.build().unwrap().into_body(1).len(), 18);
+}
+
+#[test]
 fn rejected_row_does_not_fix_column_types() {
     // A five-byte blob does not fit even as the only row of the batch.
     let mut builder = bulk_builder(12, 1);

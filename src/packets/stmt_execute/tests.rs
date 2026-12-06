@@ -274,6 +274,40 @@ fn new_rejects_too_small_packet() {
         StmtExecuteRequestBuilder::new(5, 0).unwrap_err(),
         StmtExecuteError::PacketSizeTooSmall { value: 5 }
     );
+
+    // The smallest empty execute is 10 bytes and the builder keeps one byte of headroom,
+    // so a 10-byte limit can never produce a command.
+    assert_eq!(
+        StmtExecuteRequestBuilder::new(10, 0).unwrap_err(),
+        StmtExecuteError::PacketSizeTooSmall { value: 10 }
+    );
+}
+
+#[test]
+fn rejects_packet_of_exact_max_allowed_packet() {
+    // Header (14) and one int parameter (8) make a 22-byte command.
+    let mut exact = builder(1, 22);
+    assert_eq!(
+        exact.add_param(StmtParam::int(1)),
+        Err(StmtExecuteError::PayloadTooLarge {
+            needed: 22,
+            limit: 22
+        })
+    );
+
+    let mut larger = builder(1, 23);
+    larger.add_param(StmtParam::int(1)).unwrap();
+    assert_eq!(larger.build(1).unwrap().body().len(), 22);
+}
+
+#[test]
+fn chunk_size_keeps_headroom_below_max_allowed_packet() {
+    let small = builder(1, 1024);
+    assert_eq!(small.chunk_size() + 7, 1023);
+
+    // The chunk is also capped by the largest payload of a single protocol packet.
+    let large = builder(1, MAX_PAYLOAD_LEN + 1);
+    assert_eq!(large.chunk_size() + 7, MAX_PAYLOAD_LEN);
 }
 
 #[test]

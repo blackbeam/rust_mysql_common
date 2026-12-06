@@ -578,6 +578,11 @@ impl BulkExecuteRequestBuilder {
         2 * self.types.len()
     }
 
+    /// Largest command body that may be emitted.
+    fn packet_limit(&self) -> usize {
+        self.max_allowed_packet.saturating_sub(1)
+    }
+
     /// Writes the type array right after the header of an already encoded batch.
     ///
     /// The encoded rows are shifted to the right to make room. This path is taken only when
@@ -586,7 +591,7 @@ impl BulkExecuteRequestBuilder {
     fn insert_types_after_header(&self, body: &mut Vec<u8>) -> Result<(), BulkExecuteError> {
         let types_len = self.types_len();
         let needed = body.len() as u128 + types_len as u128;
-        if needed > self.max_allowed_packet as u128 {
+        if needed > self.packet_limit() as u128 {
             return Err(BulkExecuteError::PacketSizeTooSmall {
                 needed: needed.min(usize::MAX as u128) as usize,
                 limit: self.max_allowed_packet,
@@ -702,7 +707,7 @@ impl BulkExecuteRequestBuilder {
             fixed_len >= 0,
             "type array accounting is inconsistent with the encoded body"
         );
-        let packet_limit = self.max_allowed_packet as i128;
+        let packet_limit = self.packet_limit() as i128;
 
         if fixed_len > packet_limit {
             return Err(BulkExecuteError::PacketSizeTooSmall {

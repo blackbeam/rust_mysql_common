@@ -927,11 +927,8 @@ pub struct StmtExecuteRequestBuilder {
 
 impl StmtExecuteRequestBuilder {
     /// Creates a builder for a statement with `num_params` parameters.
-    ///
-    /// `max_allowed_packet` is the limit for the whole command packet, including the command
-    /// byte.
     pub fn new(max_allowed_packet: usize, num_params: u16) -> Result<Self, StmtExecuteError> {
-        if max_allowed_packet < 10 {
+        if max_allowed_packet.saturating_sub(1) < 10 {
             return Err(StmtExecuteError::PacketSizeTooSmall {
                 value: max_allowed_packet,
             });
@@ -982,11 +979,14 @@ impl StmtExecuteRequestBuilder {
         self
     }
 
+    /// Largest command body that may be emitted.
+    fn packet_limit(&self) -> usize {
+        self.max_allowed_packet.saturating_sub(1)
+    }
+
     /// Long data chunk size for this packet budget.
     pub fn chunk_size(&self) -> usize {
-        self.max_allowed_packet
-            .min(MAX_PAYLOAD_LEN)
-            .saturating_sub(7)
+        self.packet_limit().min(MAX_PAYLOAD_LEN).saturating_sub(7)
     }
 
     fn bitmap_len(&self) -> usize {
@@ -1140,7 +1140,7 @@ impl StmtExecuteRequestBuilder {
             param.inline_len(wire_type.column_type())
         };
 
-        if !long_data && !is_null && self.body.len() + inline_len > self.max_allowed_packet {
+        if !long_data && !is_null && self.body.len() + inline_len > self.packet_limit() {
             if mode == LongDataMode::Auto && !is_raw && supports_long_data {
                 long_data = true;
             } else {
@@ -1213,7 +1213,7 @@ impl StmtExecuteRequestBuilder {
             }
         }
 
-        if self.body.len() > self.max_allowed_packet {
+        if self.body.len() > self.packet_limit() {
             return Err(StmtExecuteError::PayloadTooLarge {
                 needed: self.body.len(),
                 limit: self.max_allowed_packet,
