@@ -6,8 +6,12 @@ fn text(value: &'static str) -> &'static [u8] {
     value.as_bytes()
 }
 
+fn bulk_builder(max_allowed_packet: usize, num_params: u16) -> BulkExecuteRequestBuilder {
+    BulkExecuteRequestBuilder::new(max_allowed_packet, num_params)
+}
+
 fn two_rows() -> BulkExecuteRequest {
-    let mut builder = BulkExecuteRequestBuilder::new(1024);
+    let mut builder = bulk_builder(1024, 2);
     builder
         .add_row([Param::int(1), Param::bytes(text("abc"))])
         .unwrap();
@@ -18,7 +22,7 @@ fn two_rows() -> BulkExecuteRequest {
 }
 
 fn null_rows(row_count: usize) -> Vec<u8> {
-    let mut builder = BulkExecuteRequestBuilder::new(2 * 1024 * 1024);
+    let mut builder = bulk_builder(2 * 1024 * 1024, 1);
     for _ in 0..row_count {
         builder.add_row([Param::null()]).unwrap();
     }
@@ -45,7 +49,7 @@ fn serializes_rows_with_types() {
 
 #[test]
 fn sends_types_with_first_batch_only() {
-    let mut builder = BulkExecuteRequestBuilder::new(1024);
+    let mut builder = bulk_builder(1024, 1);
 
     builder.add_row([Param::int(1)]).unwrap();
     let first = builder.build().unwrap();
@@ -69,7 +73,7 @@ fn sends_types_with_first_batch_only() {
 
 #[test]
 fn with_results_adds_flag() {
-    let mut builder = BulkExecuteRequestBuilder::new(1024).with_results();
+    let mut builder = bulk_builder(1024, 1).with_results();
     builder.add_row([Param::int(1)]).unwrap();
 
     let request = builder.build().unwrap();
@@ -85,11 +89,20 @@ fn with_results_adds_flag() {
 
 #[test]
 fn rejects_bad_rows() {
-    let mut builder = BulkExecuteRequestBuilder::new(1024);
+    let mut builder = bulk_builder(1024, 1);
 
     assert_eq!(
         builder.add_row(Vec::<BulkParam>::new()).unwrap_err(),
         BulkExecuteError::EmptyRow
+    );
+
+    assert_eq!(
+        builder.add_row([Param::int(1), Param::int(2)]).unwrap_err(),
+        BulkExecuteError::RowArity {
+            row: 0,
+            expected: 1,
+            actual: 2
+        }
     );
 
     builder.add_row([Param::int(1)]).unwrap();
@@ -121,8 +134,19 @@ fn rejects_bad_rows() {
 }
 
 #[test]
+fn builder_rejects_zero_arity() {
+    let mut builder = bulk_builder(1024, 0);
+
+    assert_eq!(
+        builder.add_row([Param::int(1)]).unwrap_err(),
+        BulkExecuteError::NoParams
+    );
+    assert_eq!(builder.build().unwrap_err(), BulkExecuteError::NoParams);
+}
+
+#[test]
 fn returns_overflowing_row() {
-    let mut builder = BulkExecuteRequestBuilder::new(26);
+    let mut builder = bulk_builder(26, 1);
 
     assert_eq!(builder.add_row([Param::int(1)]).unwrap(), None);
     let overflow = builder.add_row([Param::int(2)]).unwrap().unwrap();
@@ -136,8 +160,38 @@ fn returns_overflowing_row() {
 }
 
 #[test]
+fn oversized_rows_do_not_overflow_and_are_returned_for_next_batch() {
+    let arity = usize::from(u16::MAX);
+    let value = vec![0; 65_536];
+    let large_row = || {
+        std::iter::repeat_with(|| Param::bytes(value.as_slice()))
+            .take(arity)
+            .collect::<Vec<_>>()
+    };
+    let max_allowed_packet = 1024 * 1024 * 1024;
+
+    let mut empty_builder = bulk_builder(max_allowed_packet, u16::MAX);
+    let error = empty_builder.add_row(large_row()).unwrap_err();
+    assert!(matches!(
+        error,
+        BulkExecuteError::RowTooLarge { needed, limit }
+            if needed > limit && limit == max_allowed_packet
+    ));
+
+    let mut builder = bulk_builder(max_allowed_packet, u16::MAX);
+    let first_row = (0..arity)
+        .map(|_| Param::null_as(ParamType::VarString))
+        .collect::<Vec<_>>();
+    assert_eq!(builder.add_row(first_row).unwrap(), None);
+
+    let returned_row = builder.add_row(large_row()).unwrap().unwrap();
+    assert_eq!(returned_row.len(), arity);
+    assert_eq!(builder.build().unwrap().row_count(), 1);
+}
+
+#[test]
 fn rejects_row_larger_than_packet() {
-    let mut builder = BulkExecuteRequestBuilder::new(10);
+    let mut builder = bulk_builder(10, 1);
 
     assert_eq!(
         builder.add_row([Param::int(1)]).unwrap_err(),
@@ -150,7 +204,7 @@ fn rejects_row_larger_than_packet() {
 
 #[test]
 fn build_iter_splits_rows() {
-    let mut builder = BulkExecuteRequestBuilder::new(26);
+    let mut builder = bulk_builder(26, 1);
     let requests = builder
         .build_iter((1..=3_i64).map(|i| [Param::int(i)]))
         .map(Result::unwrap)
@@ -198,7 +252,7 @@ fn reader_recovers_builder_rows() {
 
 #[test]
 fn deserializes_batch_without_types() {
-    let mut builder = BulkExecuteRequestBuilder::new(1024).with_types(false);
+    let mut builder = bulk_builder(1024, 1).with_types(false);
     builder.add_row([Param::int(1)]).unwrap();
 
     let request = builder.build().unwrap();
@@ -257,7 +311,7 @@ fn reader_reports_header_and_deferred_body_errors() {
     );
 
     let without_types = {
-        let mut builder = BulkExecuteRequestBuilder::new(1024).with_types(false);
+        let mut builder = bulk_builder(1024, 1).with_types(false);
         builder.add_row([Param::int(1)]).unwrap();
         builder.build().unwrap().into_body(1)
     };
@@ -340,7 +394,7 @@ fn reader_iterates_large_batch_without_materializing() {
 
 #[test]
 fn reader_borrows_context_types_when_the_packet_omits_them() {
-    let mut builder = BulkExecuteRequestBuilder::new(1024).with_types(false);
+    let mut builder = bulk_builder(1024, 1).with_types(false);
     builder.add_row([Param::int(5)]).unwrap();
     let request = builder.build().unwrap();
     let types = request.types().to_vec();
@@ -387,7 +441,7 @@ fn reader_reports_body_errors_during_iteration() {
 
 #[test]
 fn explicit_types_are_preserved() {
-    let mut builder = BulkExecuteRequestBuilder::new(1024);
+    let mut builder = bulk_builder(1024, 2);
     builder
         .add_row([
             Param::int(1).as_type(ParamType::Tiny).unwrap(),
@@ -411,7 +465,7 @@ fn explicit_types_are_preserved() {
 
 #[test]
 fn with_types_forces_types_on_every_batch() {
-    let mut builder = BulkExecuteRequestBuilder::new(1024).with_types(true);
+    let mut builder = bulk_builder(1024, 1).with_types(true);
 
     builder.add_row([Param::int(1)]).unwrap();
     let first = builder.build().unwrap();
@@ -432,7 +486,7 @@ fn with_types_forces_types_on_every_batch() {
 
 #[test]
 fn rejects_type_change_between_batches() {
-    let mut builder = BulkExecuteRequestBuilder::new(1024);
+    let mut builder = bulk_builder(1024, 1);
 
     builder.add_row([Param::int(1)]).unwrap();
     builder.build().unwrap();
@@ -456,7 +510,7 @@ fn rejects_type_change_between_batches() {
 
 #[test]
 fn json_maps_to_var_string() {
-    let mut builder = BulkExecuteRequestBuilder::new(1024);
+    let mut builder = bulk_builder(1024, 1);
     builder.add_row([Param::json(text("{}"))]).unwrap();
 
     let request = builder.build().unwrap();
@@ -471,7 +525,7 @@ fn json_maps_to_var_string() {
 
 #[test]
 fn rejects_header_larger_than_packet() {
-    let mut builder = BulkExecuteRequestBuilder::new(8);
+    let mut builder = bulk_builder(8, 1);
     assert_eq!(
         builder.add_row([Param::int(1)]).unwrap_err(),
         BulkExecuteError::PacketSizeTooSmall {
@@ -480,7 +534,7 @@ fn rejects_header_larger_than_packet() {
         }
     );
 
-    let mut builder = BulkExecuteRequestBuilder::new(6).with_types(false);
+    let mut builder = bulk_builder(6, 1).with_types(false);
     assert_eq!(
         builder.add_row([Param::int(1)]).unwrap_err(),
         BulkExecuteError::PacketSizeTooSmall {
@@ -506,7 +560,7 @@ fn rejects_rowless_batch_on_deserialize() {
 
 #[test]
 fn build_iter_reports_row_errors() {
-    let mut builder = BulkExecuteRequestBuilder::new(1024);
+    let mut builder = bulk_builder(1024, 1);
     let mut requests =
         builder.build_iter([vec![Param::int(1)], vec![Param::int(2), Param::int(3)]]);
 
@@ -523,7 +577,7 @@ fn build_iter_reports_row_errors() {
 
 #[test]
 fn serializes_default_and_ignore() {
-    let mut builder = BulkExecuteRequestBuilder::new(1024);
+    let mut builder = bulk_builder(1024, 3);
     builder
         .add_row([
             BulkParam::from(Param::int(1)),
@@ -547,7 +601,7 @@ fn serializes_default_and_ignore() {
 
 #[test]
 fn reader_recovers_default_and_ignore_cells() {
-    let mut builder = BulkExecuteRequestBuilder::new(1024);
+    let mut builder = bulk_builder(1024, 3);
     builder
         .add_row([
             BulkParam::from(Param::int(1)),
@@ -614,14 +668,16 @@ fn varstring() -> WireType {
 }
 
 #[test]
-fn builder_rejects_too_many_parameters() {
-    let mut builder = BulkExecuteRequestBuilder::new(1024 * 1024);
+fn builder_enforces_fixed_arity_on_first_row() {
+    let mut builder = bulk_builder(1024 * 1024, u16::MAX);
     let params = vec![Param::null(); usize::from(u16::MAX) + 1];
 
     assert_eq!(
         builder.add_row(params).unwrap_err(),
-        BulkExecuteError::TooManyParams {
-            count: usize::from(u16::MAX) + 1
+        BulkExecuteError::RowArity {
+            row: 0,
+            expected: usize::from(u16::MAX),
+            actual: usize::from(u16::MAX) + 1,
         }
     );
 }
@@ -629,7 +685,7 @@ fn builder_rejects_too_many_parameters() {
 #[test]
 fn builder_validates_raw_values() {
     let long = WireType::new(ColumnType::MYSQL_TYPE_LONG, StmtExecuteParamFlags::empty());
-    let mut builder = BulkExecuteRequestBuilder::new(1024);
+    let mut builder = bulk_builder(1024, 1);
 
     assert_eq!(
         builder.add_row([Param::raw(long, vec![1, 2])]).unwrap_err(),
@@ -649,17 +705,50 @@ fn builder_validates_raw_values() {
 
 #[test]
 fn with_types_after_rows_resyncs_body() {
-    let mut builder = BulkExecuteRequestBuilder::new(1024);
+    let mut builder = bulk_builder(1024, 1);
     builder.add_row([Param::int(1)]).unwrap();
     builder = builder.with_types(false);
     let bytes = builder.build().unwrap().into_body(1);
     assert_eq!(bytes.len(), 7 + 9);
+    assert_eq!(&bytes[7..], &[0x00, 1, 0, 0, 0, 0, 0, 0, 0]);
 
-    let mut builder = BulkExecuteRequestBuilder::new(1024);
+    let mut builder = bulk_builder(1024, 1);
     builder.add_row([Param::int(1)]).unwrap();
     builder.build().unwrap();
     builder.add_row([Param::int(2)]).unwrap();
     builder = builder.with_types(true);
     let bytes = builder.build().unwrap().into_body(1);
     assert_eq!(bytes.len(), 7 + 2 + 9);
+    assert_eq!(&bytes[7..9], &[ColumnType::MYSQL_TYPE_LONGLONG as u8, 0]);
+    assert_eq!(&bytes[9..], &[0x00, 2, 0, 0, 0, 0, 0, 0, 0]);
+}
+
+#[test]
+fn budget_reserves_the_type_array_after_layout_changes() {
+    // `with_types(true)` after a row was encoded without the type array: `body` holds
+    // 7 + 9 = 16 bytes and the type array still has to be added, so 16 + 2 = 18 > 17.
+    let mut builder = bulk_builder(17, 1).with_types(false);
+    builder.add_row([Param::int(1)]).unwrap();
+    let mut builder = builder.with_types(true);
+    assert_eq!(
+        builder.add_row([Param::int(2)]).unwrap_err(),
+        BulkExecuteError::PacketSizeTooSmall {
+            needed: 18,
+            limit: 17,
+        }
+    );
+
+    // The first row of the next batch reserves the same bytes: 7 + 2 = 9 for the fixed part,
+    // so a 9-byte row needs 18 bytes even though it would fit without the type array.
+    let mut builder = bulk_builder(17, 1).with_types(false);
+    builder.add_row([Param::int(1)]).unwrap();
+    builder.build().unwrap();
+    let mut builder = builder.with_types(true);
+    assert_eq!(
+        builder.add_row([Param::int(2)]).unwrap_err(),
+        BulkExecuteError::RowTooLarge {
+            needed: 18,
+            limit: 17,
+        }
+    );
 }

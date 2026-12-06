@@ -849,6 +849,14 @@ impl WireType {
     pub fn is_unsigned(self) -> bool {
         self.flags.contains(StmtExecuteParamFlags::UNSIGNED)
     }
+
+    /// Wire encoding of this type: the column type byte followed by the parameter flags.
+    ///
+    /// Slice form of the [`MySerialize`] encoding: callers that own the destination buffer can
+    /// write a type array in place without building a temporary `Vec`.
+    pub(crate) fn as_bytes(self) -> [u8; 2] {
+        [self.column_type as u8, self.flags.bits()]
+    }
 }
 
 impl From<(ColumnType, StmtExecuteParamFlags)> for WireType {
@@ -865,8 +873,7 @@ impl From<WireType> for (ColumnType, StmtExecuteParamFlags) {
 
 impl MySerialize for WireType {
     fn serialize(&self, buf: &mut Vec<u8>) {
-        buf.put_u8(self.column_type as u8);
-        buf.put_u8(self.flags.bits());
+        buf.put_slice(&self.as_bytes());
     }
 }
 

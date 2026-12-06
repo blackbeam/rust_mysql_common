@@ -484,6 +484,8 @@ fn bulk_error(error: BulkExecuteError) -> io::Error {
 #[derive(Debug, Clone)]
 pub struct BulkExecuteRequestBuilder {
     max_allowed_packet: usize,
+    /// Fixed statement arity; `types` remains empty until the first accepted row supplies it.
+    num_params: u16,
     flags: StmtBulkExecuteFlags,
     send_types: Option<bool>,
     body: Vec<u8>,
@@ -494,9 +496,14 @@ pub struct BulkExecuteRequestBuilder {
 }
 
 impl BulkExecuteRequestBuilder {
-    pub fn new(max_allowed_packet: usize) -> Self {
+    /// Creates a builder for a statement with the fixed arity `num_params`.
+    ///
+    /// A zero arity is accepted here but rejected by `add_row` and `build` with
+    /// [`BulkExecuteError::NoParams`].
+    pub fn new(max_allowed_packet: usize, num_params: u16) -> Self {
         Self {
             max_allowed_packet,
+            num_params,
             flags: StmtBulkExecuteFlags::empty(),
             send_types: None,
             body: Self::header(),
@@ -530,7 +537,8 @@ impl BulkExecuteRequestBuilder {
     /// `2 * arity` bytes are reserved for them at `add_row` time. Call this method before adding
     /// rows to the batch (or right after [`BulkExecuteRequestBuilder::build`]). Changing it after
     /// rows were added is allowed, but the budget for those rows was computed with the previous
-    /// setting, so the next [`BulkExecuteRequestBuilder::build`] may return
+    /// setting, so the next [`BulkExecuteRequestBuilder::add_row`] or
+    /// [`BulkExecuteRequestBuilder::build`] may return
     /// [`BulkExecuteError::PacketSizeTooSmall`] (when types are turned on) or just produce a
     /// smaller packet (when types are turned off).
     pub fn with_types(mut self, with_types: bool) -> Self {
@@ -550,10 +558,54 @@ impl BulkExecuteRequestBuilder {
         self.send_types.unwrap_or(self.first_batch)
     }
 
-    fn types_bytes(&self) -> Vec<u8> {
-        let mut bytes = Vec::with_capacity(2 * self.types.len());
-        Seq::<WireType, Unknown>::new(self.types.as_slice()).serialize(&mut bytes);
-        bytes
+    /// Difference between the type array currently stored in `body` and the one [`Self::build`]
+    /// will produce for this batch.
+    ///
+    /// The array is written into `body` together with the first row of a batch, so the
+    /// adjustment is non-zero only before that row and right after [`Self::with_types`] changes
+    /// the target layout. In the common case it is zero and the batch size is just `body.len()`.
+    fn type_section_adjustment(&self) -> i128 {
+        let section = 2 * i128::from(self.num_params);
+        match (self.sends_types(), self.types_in_body) {
+            (true, false) => section,
+            (false, true) => -section,
+            _ => 0,
+        }
+    }
+
+    /// Size of the encoded type array.
+    fn types_len(&self) -> usize {
+        2 * self.types.len()
+    }
+
+    /// Writes the type array right after the header of an already encoded batch.
+    ///
+    /// The encoded rows are shifted to the right to make room. This path is taken only when
+    /// [`Self::with_types`] turned the types on after the rows were encoded without them; in the
+    /// common case the array is written together with the first row by [`Self::add_row`].
+    fn insert_types_after_header(&self, body: &mut Vec<u8>) -> Result<(), BulkExecuteError> {
+        let types_len = self.types_len();
+        let needed = body.len() as u128 + types_len as u128;
+        if needed > self.max_allowed_packet as u128 {
+            return Err(BulkExecuteError::PacketSizeTooSmall {
+                needed: needed.min(usize::MAX as u128) as usize,
+                limit: self.max_allowed_packet,
+            });
+        }
+
+        body.reserve(types_len);
+        let rows_start = body.len();
+        body.resize(rows_start + types_len, 0);
+        body.copy_within(7..rows_start, 7 + types_len);
+        let mut type_slots = &mut body[7..7 + types_len];
+        for &wire_type in &self.types {
+            let (slot, rest) = type_slots.split_at_mut(2);
+            slot.copy_from_slice(&wire_type.as_bytes());
+            type_slots = rest;
+        }
+        debug_assert!(type_slots.is_empty());
+
+        Ok(())
     }
 
     /// Adds a row of parameters.
@@ -579,20 +631,18 @@ impl BulkExecuteRequestBuilder {
         &mut self,
         params: Vec<BulkParam<'p>>,
     ) -> Result<Option<Vec<BulkParam<'p>>>, BulkExecuteError> {
+        if self.num_params == 0 {
+            return Err(BulkExecuteError::NoParams);
+        }
+
         if params.is_empty() {
             return Err(BulkExecuteError::EmptyRow);
         }
 
-        if params.len() > usize::from(u16::MAX) {
-            return Err(BulkExecuteError::TooManyParams {
-                count: params.len(),
-            });
-        }
-
-        if !self.types.is_empty() && self.types.len() != params.len() {
+        if params.len() != usize::from(self.num_params) {
             return Err(BulkExecuteError::RowArity {
                 row: self.row_count,
-                expected: self.types.len(),
+                expected: usize::from(self.num_params),
                 actual: params.len(),
             });
         }
@@ -634,36 +684,45 @@ impl BulkExecuteRequestBuilder {
         }
 
         let sends_types = self.sends_types();
-        let target_types_len = if sends_types { 2 * types.len() } else { 0 };
-        let current_types_len = if self.types_in_body {
-            2 * self.types.len()
-        } else {
-            0
-        };
-        let fixed_len = self.body.len() + target_types_len - current_types_len;
 
-        if fixed_len > self.max_allowed_packet {
+        // Size of the batch as `build` would emit it, before this row: the encoded part plus the
+        // type array the target layout adds or drops. Widened beyond `usize` so that the sum
+        // cannot overflow on 32-bit targets.
+        let fixed_len = self.body.len() as i128 + self.type_section_adjustment();
+        debug_assert!(
+            fixed_len >= 0,
+            "type array accounting is inconsistent with the encoded body"
+        );
+        let packet_limit = self.max_allowed_packet as i128;
+
+        if fixed_len > packet_limit {
             return Err(BulkExecuteError::PacketSizeTooSmall {
-                needed: fixed_len,
+                needed: usize::try_from(fixed_len).unwrap_or(usize::MAX),
                 limit: self.max_allowed_packet,
             });
         }
 
-        let mut row_len = 0;
+        // Once a non-empty batch has no room for this row, hand it back immediately so the caller
+        // can flush the current batch.
+        let mut packet_len = fixed_len;
+        let mut row_exceeds_packet = false;
 
         for (param, wire_type) in params.iter().zip(&types) {
-            row_len += 1 + param.inline_len(wire_type.column_type());
+            packet_len =
+                packet_len.saturating_add(1 + param.inline_len(wire_type.column_type()) as i128);
+            if packet_len > packet_limit {
+                row_exceeds_packet = true;
+                if self.row_count > 0 {
+                    return Ok(Some(params));
+                }
+            }
         }
 
-        if fixed_len + row_len > self.max_allowed_packet {
-            if self.row_count == 0 {
-                return Err(BulkExecuteError::RowTooLarge {
-                    needed: fixed_len + row_len,
-                    limit: self.max_allowed_packet,
-                });
-            }
-
-            return Ok(Some(params));
+        if row_exceeds_packet {
+            return Err(BulkExecuteError::RowTooLarge {
+                needed: usize::try_from(packet_len).unwrap_or(usize::MAX),
+                limit: self.max_allowed_packet,
+            });
         }
 
         if self.types.is_empty() {
@@ -675,18 +734,19 @@ impl BulkExecuteRequestBuilder {
             // first row of the batch, so `build` does not have to move the rows.
             self.types_in_body = sends_types;
             if sends_types {
-                let types_bytes = self.types_bytes();
-                self.body.extend_from_slice(&types_bytes);
+                // Append the type array straight into the body: no intermediate buffer.
+                let types_len = self.types_len();
+                self.body.reserve(types_len);
+                Seq::<WireType, Unknown>::new(self.types.as_slice()).serialize(&mut self.body);
             }
         }
 
         for (param, wire_type) in params.iter().zip(&self.types) {
             self.body.put_u8(param.indicator().into());
-            match param {
-                BulkParam::Value(value) if !value.data().is_null() => {
-                    value.serialize_value(wire_type.column_type(), &mut self.body);
-                }
-                _ => {}
+            if let BulkParam::Value(value) = param
+                && !value.data().is_null()
+            {
+                value.serialize_value(wire_type.column_type(), &mut self.body);
             }
         }
 
@@ -699,6 +759,9 @@ impl BulkExecuteRequestBuilder {
     ///
     /// The builder can be reused for the next batch of the same statement.
     pub fn build(&mut self) -> Result<BulkExecuteRequest, BulkExecuteError> {
+        if self.num_params == 0 {
+            return Err(BulkExecuteError::NoParams);
+        }
         if self.row_count == 0 {
             return Err(BulkExecuteError::NoRows);
         }
@@ -707,18 +770,15 @@ impl BulkExecuteRequestBuilder {
         let mut body = mem::take(&mut self.body);
 
         if sends_types && !self.types_in_body {
-            let types_bytes = self.types_bytes();
-            let needed = body.len() + types_bytes.len();
-            if needed > self.max_allowed_packet {
+            if let Err(err) = self.insert_types_after_header(&mut body) {
                 self.body = body;
-                return Err(BulkExecuteError::PacketSizeTooSmall {
-                    needed,
-                    limit: self.max_allowed_packet,
-                });
+                return Err(err);
             }
-            body.splice(7..7, types_bytes);
         } else if !sends_types && self.types_in_body {
-            body.drain(7..7 + 2 * self.types.len());
+            // `types_in_body` means the type array was written right after the header.
+            let types_len = self.types_len();
+            debug_assert!(body.len() >= 7 + types_len);
+            body.drain(7..7 + types_len);
         }
 
         let mut flags = self.flags;
