@@ -131,6 +131,26 @@ pub enum ParamData<'a> {
         seconds: u8,
         micros: u32,
     },
+    /// Datetime with a time zone offset.
+    ///
+    /// Encoded with the 13-byte form of the binary protocol (`MYSQL_TIMESTAMP_DATETIME_TZ` in
+    /// the C API).
+    ///
+    /// **This is MySQL only.** MySQL 8.0.19+ converts the value from `offset_minutes` to the
+    /// session time zone and then drops the offset. Other servers, including MariaDB and MySQL
+    /// older than 8.0.19, accept the parameter but ignore the offset, so the local wall time is
+    /// used as is.
+    DateTimeTz {
+        year: u16,
+        month: u8,
+        day: u8,
+        hour: u8,
+        minute: u8,
+        second: u8,
+        micros: u32,
+        /// Offset from UTC in minutes, as on the wire; must be within ±14:00 (±840 minutes).
+        offset_minutes: i16,
+    },
 }
 
 /// A parameter value together with its wire type.
@@ -249,6 +269,43 @@ impl<'a> Param<'a> {
         }
     }
 
+    /// Datetime with a time zone offset (the 13-byte `MYSQL_TIMESTAMP_DATETIME_TZ` form).
+    ///
+    /// **MySQL only**: MySQL 8.0.19+ converts the value from `offset_minutes` to the session
+    /// time zone before using it. Other servers, including MariaDB, accept the parameter but
+    /// ignore the offset and use the local wall time as is.
+    ///
+    /// `offset_minutes` is measured in minutes, like in the binary protocol (the C API and
+    /// `chrono` work in seconds, so pass `offset_seconds / 60`). It must be within ±14:00
+    /// (±840 minutes); the date must be non-zero (`month` and `day` at least 1) because the
+    /// server cannot convert a zero date between time zones. These constraints are checked when
+    /// the parameter is added to a builder.
+    #[allow(clippy::too_many_arguments)]
+    pub fn datetime_tz(
+        year: u16,
+        month: u8,
+        day: u8,
+        hour: u8,
+        minute: u8,
+        second: u8,
+        micros: u32,
+        offset_minutes: i16,
+    ) -> Self {
+        Self {
+            data: ParamData::DateTimeTz {
+                year,
+                month,
+                day,
+                hour,
+                minute,
+                second,
+                micros,
+                offset_minutes,
+            },
+            kind: ParamKind::Typed(ParamType::DateTime),
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn time(
         negative: bool,
@@ -347,7 +404,9 @@ impl<'a> Param<'a> {
     ///
     /// Typed parameters are converted directly. Raw parameters (including the ones produced by command
     /// deserialization) are decoded from their wire bytes using the stored column type;
-    /// unsupported types and malformed bytes are reported as errors.
+    /// unsupported types and malformed bytes are reported as errors, namely
+    /// the [`ParamData::DateTimeTz`] parameter since [`Value`] has no place for a time zone offset,
+    /// and applying it requires the session time zone, which the client does not know.
     pub fn value(&self) -> io::Result<Value> {
         match &self.data {
             ParamData::Null => Ok(Value::NULL),
@@ -383,6 +442,7 @@ impl<'a> Param<'a> {
             } => Ok(Value::Time(
                 *negative, *days, *hours, *minutes, *seconds, *micros,
             )),
+            ParamData::DateTimeTz { .. } => Err(datetime_tz_value_error()),
         }
     }
 
@@ -430,6 +490,39 @@ impl<'a> Param<'a> {
                 }
                 if *micros >= 1_000_000 {
                     return Err("micros");
+                }
+            }
+            ParamData::DateTimeTz {
+                month,
+                day,
+                hour,
+                minute,
+                second,
+                micros,
+                offset_minutes,
+                ..
+            } => {
+                // The server cannot convert a value without a date between time zones.
+                if *month == 0 || *day == 0 {
+                    return Err(if *month == 0 { "month" } else { "day" });
+                }
+                validate_date(*month, *day)?;
+                if *hour > 23 {
+                    return Err("hour");
+                }
+                if *minute > 59 {
+                    return Err("minute");
+                }
+                if *second > 59 {
+                    return Err("second");
+                }
+                if *micros >= 1_000_000 {
+                    return Err("micros");
+                }
+                if *offset_minutes < -MAX_TIME_ZONE_OFFSET_MINUTES
+                    || *offset_minutes > MAX_TIME_ZONE_OFFSET_MINUTES
+                {
+                    return Err("offset_minutes");
                 }
             }
             ParamData::Time {
@@ -508,6 +601,28 @@ impl<'a> Param<'a> {
                 micros,
             } => {
                 put_time(*negative, *days, *hours, *minutes, *seconds, *micros, buf);
+            }
+            ParamData::DateTimeTz {
+                year,
+                month,
+                day,
+                hour,
+                minute,
+                second,
+                micros,
+                offset_minutes,
+            } => {
+                put_datetime_tz(
+                    *year,
+                    *month,
+                    *day,
+                    *hour,
+                    *minute,
+                    *second,
+                    *micros,
+                    *offset_minutes,
+                    buf,
+                );
             }
         }
     }
@@ -599,6 +714,7 @@ impl ParamData<'_> {
                 8 => 9,
                 _ => 13,
             },
+            ParamData::DateTimeTz { .. } => 14,
         }
     }
 }
@@ -717,6 +833,28 @@ fn convert_data<'a>(
             }
             _ => Err(incompatible()),
         },
+        DateTimeTz {
+            year,
+            month,
+            day,
+            hour,
+            minute,
+            second,
+            micros,
+            offset_minutes,
+        } => match ty {
+            T::DateTime | T::Timestamp => Ok(DateTimeTz {
+                year,
+                month,
+                day,
+                hour,
+                minute,
+                second,
+                micros,
+                offset_minutes,
+            }),
+            _ => Err(incompatible()),
+        },
         Time {
             negative,
             days,
@@ -749,6 +887,7 @@ impl ParamData<'_> {
             ParamData::Double(_) => "double",
             ParamData::Date { .. } => "date",
             ParamData::DateTime { .. } => "datetime",
+            ParamData::DateTimeTz { .. } => "datetime_tz",
             ParamData::Time { .. } => "time",
         }
     }
@@ -873,6 +1012,38 @@ fn put_datetime(
     }
 }
 
+/// The documented time zone offset range, in minutes (±14:00).
+///
+/// This is the range of offsets in datetime literals and of the `time_zone` variable, and the C
+/// API asserts it (in seconds) when it encodes the 13-byte form. The server itself accepts any
+/// signed 16-bit minute value in a binary parameter and only fails when the converted value does
+/// not fit.
+const MAX_TIME_ZONE_OFFSET_MINUTES: i16 = 14 * 60;
+
+/// Writes the 13-byte datetime form with a time zone offset (MySQL only).
+#[allow(clippy::too_many_arguments)]
+fn put_datetime_tz(
+    year: u16,
+    month: u8,
+    day: u8,
+    hour: u8,
+    minute: u8,
+    second: u8,
+    micros: u32,
+    offset_minutes: i16,
+    buf: &mut Vec<u8>,
+) {
+    buf.put_u8(13);
+    buf.put_u16_le(year);
+    buf.put_u8(month);
+    buf.put_u8(day);
+    buf.put_u8(hour);
+    buf.put_u8(minute);
+    buf.put_u8(second);
+    buf.put_u32_le(micros);
+    buf.put_i16_le(offset_minutes);
+}
+
 #[allow(clippy::too_many_arguments)]
 fn put_time(
     negative: bool,
@@ -905,8 +1076,23 @@ fn put_time(
         }
     }
 }
+fn datetime_tz_value_error() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidInput,
+        "datetime with a time zone offset cannot be converted into Value",
+    )
+}
+
 /// Decodes raw parameter wire bytes into a [`Value`].
 fn decode_raw_value(wire_type: WireType, data: &[u8]) -> io::Result<Value> {
+    if matches!(
+        wire_type.column_type(),
+        ColumnType::MYSQL_TYPE_DATETIME | ColumnType::MYSQL_TYPE_TIMESTAMP
+    ) && data.first() == Some(&13)
+    {
+        return Err(datetime_tz_value_error());
+    }
+
     let mut column_flags = ColumnFlags::empty();
     column_flags.set(ColumnFlags::UNSIGNED_FLAG, wire_type.is_unsigned());
 

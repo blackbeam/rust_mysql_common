@@ -70,6 +70,13 @@ pub enum BulkExecuteError {
         actual: WireType,
     },
 
+    #[error("row {row}, parameter {column}: field `{field}` is invalid")]
+    InvalidParam {
+        row: usize,
+        column: usize,
+        field: &'static str,
+    },
+
     #[error("row {row}, parameter {column}: invalid raw value")]
     InvalidRawValue { row: usize, column: usize },
 
@@ -619,6 +626,10 @@ impl BulkExecuteRequestBuilder {
     /// batch and add the returned row to the next one. The row is encoded immediately, so it does
     /// not need to outlive this call.
     ///
+    /// Values are validated like in [`StmtExecuteRequestBuilder::add_param`]: out-of-range
+    /// temporal fields and time zone offsets that do not fit the wire format are rejected with
+    /// [`BulkExecuteError::InvalidParam`].
+    ///
     /// Values can be passed directly because [`Param`] implements `Into<BulkParam>`. NULL values
     /// must use the same wire type as other rows of the column, e.g. [`Param::null_as`].
     /// `DEFAULT`/`IGNORE` parameters need a type for the type array; use
@@ -675,6 +686,19 @@ impl BulkExecuteRequestBuilder {
                     actual,
                 });
             }
+        }
+
+        for (column, param) in params.iter().enumerate() {
+            let BulkParam::Value(param) = param else {
+                continue;
+            };
+            param
+                .validate()
+                .map_err(|field| BulkExecuteError::InvalidParam {
+                    row: self.row_count,
+                    column,
+                    field,
+                })?;
         }
 
         for (column, (param, &wire_type)) in params.iter().zip(column_types).enumerate() {

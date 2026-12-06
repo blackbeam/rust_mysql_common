@@ -740,6 +740,62 @@ fn builder_validates_raw_values() {
 }
 
 #[test]
+fn builder_validates_params() {
+    let mut builder = bulk_builder(1024, 1);
+    assert_eq!(
+        builder
+            .add_row([Param::datetime(2024, 5, 15, 25, 0, 0, 0)])
+            .unwrap_err(),
+        BulkExecuteError::InvalidParam {
+            row: 0,
+            column: 0,
+            field: "hour"
+        }
+    );
+
+    // Time zone offsets must fit the wire format, which stores whole minutes.
+    let mut builder = bulk_builder(1024, 1);
+    assert_eq!(
+        builder
+            .add_row([Param::datetime_tz(2024, 5, 15, 10, 0, 0, 0, 900)])
+            .unwrap_err(),
+        BulkExecuteError::InvalidParam {
+            row: 0,
+            column: 0,
+            field: "offset_minutes"
+        }
+    );
+
+    // A valid time zone offset is accepted.
+    let mut builder = bulk_builder(1024, 1);
+    assert_eq!(
+        builder
+            .add_row([Param::datetime_tz(2024, 5, 15, 10, 0, 0, 0, 180)])
+            .unwrap(),
+        None
+    );
+
+    // The row index is reported for later rows too.
+    let mut builder = bulk_builder(1024, 1);
+    assert_eq!(
+        builder
+            .add_row([Param::datetime(2024, 5, 15, 10, 0, 0, 0)])
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        builder
+            .add_row([Param::datetime(2024, 5, 15, 10, 60, 0, 0)])
+            .unwrap_err(),
+        BulkExecuteError::InvalidParam {
+            row: 1,
+            column: 0,
+            field: "minute"
+        }
+    );
+}
+
+#[test]
 fn with_types_after_rows_resyncs_body() {
     let mut builder = bulk_builder(1024, 1);
     builder.add_row([Param::int(1)]).unwrap();

@@ -329,8 +329,22 @@ impl Value {
         }
     }
 
-    fn deserialize_datetime(buf: &mut ParseBuf<'_>) -> io::Result<Self> {
+    fn deserialize_datetime(column_type: ColumnType, buf: &mut ParseBuf<'_>) -> io::Result<Self> {
         let len = buf.checked_eat_u8().ok_or_else(unexpected_buf_eof)?;
+
+        // The binary protocol has a fixed set of payload lengths per type. Anything else can
+        // only come from a broken server, so it is rejected instead of being read as a zero
+        // or a partially filled value.
+        let valid_len = match column_type {
+            ColumnType::MYSQL_TYPE_DATE | ColumnType::MYSQL_TYPE_NEWDATE => matches!(len, 0 | 4),
+            ColumnType::MYSQL_TYPE_TIMESTAMP | ColumnType::MYSQL_TYPE_DATETIME => {
+                matches!(len, 0 | 4 | 7 | 11)
+            }
+            _ => false,
+        };
+        if !valid_len {
+            return Err(invalid_temporal_len(column_type, len));
+        }
 
         let mut year = 0u16;
         let mut month = 0u8;
@@ -363,6 +377,10 @@ impl Value {
 
     fn deserialize_time(buf: &mut ParseBuf<'_>) -> io::Result<Self> {
         let len = buf.checked_eat_u8().ok_or_else(unexpected_buf_eof)?;
+
+        if !matches!(len, 0 | 8 | 12) {
+            return Err(invalid_temporal_len(ColumnType::MYSQL_TYPE_TIME, len));
+        }
 
         let mut is_negative = false;
         let mut days = 0u32;
@@ -443,7 +461,7 @@ impl Value {
             ColumnType::MYSQL_TYPE_TIMESTAMP
             | ColumnType::MYSQL_TYPE_DATE
             | ColumnType::MYSQL_TYPE_NEWDATE
-            | ColumnType::MYSQL_TYPE_DATETIME => Self::deserialize_datetime(buf),
+            | ColumnType::MYSQL_TYPE_DATETIME => Self::deserialize_datetime(column_type, buf),
             ColumnType::MYSQL_TYPE_TIME => Self::deserialize_time(buf),
             ColumnType::MYSQL_TYPE_NULL => Ok(NULL),
             column_type => Err(io::Error::new(
@@ -452,6 +470,13 @@ impl Value {
             )),
         }
     }
+}
+
+fn invalid_temporal_len(column_type: ColumnType, len: u8) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!("invalid {column_type:?} value length: {len}"),
+    )
 }
 
 impl fmt::Debug for Value {
@@ -685,5 +710,85 @@ mod test {
         assert_eq!(Value::deserialize_text(&mut buf)?, Bytes(b"7".to_vec()));
 
         Ok(())
+    }
+
+    #[test]
+    fn rejects_temporal_values_with_unexpected_length() {
+        use crate::constants::{ColumnFlags, ColumnType};
+        use crate::value::Value::*;
+
+        fn parse(column_type: ColumnType, bytes: &[u8]) -> io::Result<Value> {
+            let mut buf = ParseBuf(bytes);
+            Value::deserialize_bin((column_type, ColumnFlags::empty()), &mut buf)
+        }
+
+        // A one-byte DATE used to be silently parsed as the zero date.
+        assert_eq!(
+            parse(ColumnType::MYSQL_TYPE_DATE, &[1, 0x42])
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+
+        // Zero length means the zero value and stays valid.
+        assert_eq!(
+            parse(ColumnType::MYSQL_TYPE_DATE, &[0]).unwrap(),
+            Date(0, 0, 0, 0, 0, 0, 0)
+        );
+        assert_eq!(
+            parse(ColumnType::MYSQL_TYPE_DATE, &[4, 0xe8, 0x07, 0x05, 0x0f]).unwrap(),
+            Date(2024, 5, 15, 0, 0, 0, 0)
+        );
+
+        // 13-byte datetimes exist only in parameters (time zone displacement), never in a
+        // result set, so they are rejected here together with other impossible lengths.
+        for len in [5u8, 6, 8, 9, 10, 12, 13] {
+            let mut bytes = vec![len];
+            bytes.resize(usize::from(len) + 1, 0);
+            assert_eq!(
+                parse(ColumnType::MYSQL_TYPE_DATETIME, &bytes)
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::InvalidData,
+                "DATETIME with length {len}"
+            );
+        }
+
+        assert_eq!(
+            parse(
+                ColumnType::MYSQL_TYPE_DATETIME,
+                &[11, 0xe8, 0x07, 0x05, 0x0f, 0x0a, 0x0b, 0x0c, 1, 0, 0, 0]
+            )
+            .unwrap(),
+            Date(2024, 5, 15, 10, 11, 12, 1)
+        );
+
+        assert_eq!(
+            parse(ColumnType::MYSQL_TYPE_TIME, &[8, 0, 0, 0, 0, 0, 12, 34, 56]).unwrap(),
+            Time(false, 0, 12, 34, 56, 0)
+        );
+        assert_eq!(
+            parse(
+                ColumnType::MYSQL_TYPE_TIME,
+                &[12, 0, 0, 0, 0, 0, 12, 34, 56, 1, 0, 0, 0]
+            )
+            .unwrap(),
+            Time(false, 0, 12, 34, 56, 1)
+        );
+        assert_eq!(
+            parse(ColumnType::MYSQL_TYPE_TIME, &[1, 0x42])
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert_eq!(
+            parse(
+                ColumnType::MYSQL_TYPE_TIME,
+                &[9, 0, 0, 0, 0, 0, 12, 34, 56, 0]
+            )
+            .unwrap_err()
+            .kind(),
+            io::ErrorKind::InvalidData
+        );
     }
 }

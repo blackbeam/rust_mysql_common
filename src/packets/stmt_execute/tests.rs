@@ -311,6 +311,102 @@ fn chunk_size_keeps_headroom_below_max_allowed_packet() {
 }
 
 #[test]
+fn serializes_datetime_with_time_zone_offset() {
+    let mut builder = builder(1, 1024);
+    builder
+        .add_param(StmtParam::new(Param::datetime_tz(
+            2024, 5, 15, 10, 0, 0, 0, 180,
+        )))
+        .unwrap();
+
+    let body = builder.build(1).unwrap().into_body();
+
+    // 1 command + 4 stmt_id + 1 flags + 4 iteration count + 1 bitmap + 1 flag byte.
+    assert_eq!(
+        &body[12..14],
+        &[ColumnType::MYSQL_TYPE_DATETIME as u8, 0],
+        "wire type"
+    );
+    // 1 length + 2 years + month + day + hour + minute + second + 4 micros + 2 offset minutes.
+    assert_eq!(
+        &body[14..],
+        &[
+            13, 0xe8, 0x07, 0x05, 0x0f, 0x0a, 0, 0, 0, 0, 0, 0, 0xb4, 0x00
+        ]
+    );
+}
+
+#[test]
+fn serializes_negative_time_zone_offset() {
+    let mut builder = builder(1, 1024);
+    builder
+        .add_param(StmtParam::new(Param::datetime_tz(
+            2024, 5, 15, 10, 0, 0, 0, -480,
+        )))
+        .unwrap();
+
+    let body = builder.build(1).unwrap().into_body();
+    // -08:00 is -480 minutes, i.e. 0xfe20 in little-endian.
+    assert_eq!(&body[26..], &[0x20, 0xfe]);
+}
+
+#[test]
+fn rejects_datetime_tz_with_out_of_range_offset() {
+    let mut too_large = builder(1, 1024);
+    assert_eq!(
+        too_large.add_param(StmtParam::new(Param::datetime_tz(
+            2024, 5, 15, 10, 0, 0, 0, 900
+        ))),
+        Err(StmtExecuteError::InvalidParam {
+            index: 0,
+            field: "offset_minutes",
+        })
+    );
+
+    let mut too_small = builder(1, 1024);
+    assert_eq!(
+        too_small.add_param(StmtParam::new(Param::datetime_tz(
+            2024, 5, 15, 10, 0, 0, 0, -900
+        ))),
+        Err(StmtExecuteError::InvalidParam {
+            index: 0,
+            field: "offset_minutes",
+        })
+    );
+
+    // The server cannot convert a zero date between time zones.
+    let mut zero_date = builder(1, 1024);
+    assert_eq!(
+        zero_date.add_param(StmtParam::new(Param::datetime_tz(0, 0, 0, 0, 0, 0, 0, 0))),
+        Err(StmtExecuteError::InvalidParam {
+            index: 0,
+            field: "month",
+        })
+    );
+}
+
+#[test]
+fn datetime_tz_cannot_be_converted_into_value() {
+    let param = Param::datetime_tz(2024, 5, 15, 10, 0, 0, 0, 180);
+    assert_eq!(
+        param.value().unwrap_err().kind(),
+        io::ErrorKind::InvalidInput
+    );
+
+    // A parsed command keeps parameters in their raw form, so `values()` hits the same error
+    // coming from the raw decoder.
+    let mut builder = builder(1, 1024);
+    builder.add_param(StmtParam::new(param)).unwrap();
+    let body = builder.build(1).unwrap().into_body();
+    let command =
+        ComStmtExecute::deserialize(ComStmtExecuteCtx::new(1), &mut ParseBuf(&body)).unwrap();
+    assert_eq!(
+        command.params().values().unwrap_err().kind(),
+        io::ErrorKind::InvalidInput
+    );
+}
+
+#[test]
 fn structural_command_roundtrip() {
     let mut builder = builder(2, 1024);
     builder.add_param(StmtParam::int(1)).unwrap();
