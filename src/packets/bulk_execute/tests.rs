@@ -203,6 +203,25 @@ fn rejects_row_larger_than_packet() {
 }
 
 #[test]
+fn rejected_row_does_not_fix_column_types() {
+    // A five-byte blob does not fit even as the only row of the batch.
+    let mut builder = bulk_builder(12, 1);
+    assert!(matches!(
+        builder.add_row([Param::blob(&b"abcde"[..])]).unwrap_err(),
+        BulkExecuteError::RowTooLarge { .. }
+    ));
+
+    // The rejected row must not have become the source of the column types.
+    assert_eq!(
+        builder
+            .add_row([Param::null_as(ParamType::VarString)])
+            .unwrap(),
+        None
+    );
+    assert_eq!(builder.build().unwrap().types(), &[varstring()]);
+}
+
+#[test]
 fn build_iter_splits_rows() {
     let mut builder = bulk_builder(26, 1);
     let requests = builder

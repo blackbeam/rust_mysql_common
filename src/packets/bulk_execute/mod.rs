@@ -647,23 +647,32 @@ impl BulkExecuteRequestBuilder {
             });
         }
 
-        let types = params
-            .iter()
-            .map(|param| param.wire_type())
-            .collect::<Vec<_>>();
+        // Column wire types. They are derived from the row only until the builder learns them;
+        // later rows are checked against the stored ones without allocating.
+        let derived_types = self.types.is_empty().then(|| {
+            params
+                .iter()
+                .map(|param| param.wire_type())
+                .collect::<Vec<_>>()
+        });
+        let column_types: &[WireType] = match &derived_types {
+            Some(types) => types,
+            None => &self.types,
+        };
 
-        for (column, (actual, expected)) in types.iter().zip(&self.types).enumerate() {
+        for (column, (param, &expected)) in params.iter().zip(column_types).enumerate() {
+            let actual = param.wire_type();
             if actual != expected {
                 return Err(BulkExecuteError::CellTypeMismatch {
                     row: self.row_count,
                     column,
-                    expected: *expected,
-                    actual: *actual,
+                    expected,
+                    actual,
                 });
             }
         }
 
-        for (column, (param, wire_type)) in params.iter().zip(&types).enumerate() {
+        for (column, (param, &wire_type)) in params.iter().zip(column_types).enumerate() {
             let BulkParam::Value(value) = param else {
                 continue;
             };
@@ -702,12 +711,9 @@ impl BulkExecuteRequestBuilder {
             });
         }
 
-        // Once a non-empty batch has no room for this row, hand it back immediately so the caller
-        // can flush the current batch.
         let mut packet_len = fixed_len;
         let mut row_exceeds_packet = false;
-
-        for (param, wire_type) in params.iter().zip(&types) {
+        for (param, &wire_type) in params.iter().zip(column_types) {
             packet_len =
                 packet_len.saturating_add(1 + param.inline_len(wire_type.column_type()) as i128);
             if packet_len > packet_limit {
@@ -725,16 +731,14 @@ impl BulkExecuteRequestBuilder {
             });
         }
 
-        if self.types.is_empty() {
-            self.types = types;
+        // Adopt types when row is accepted.
+        if let Some(derived_types) = derived_types {
+            self.types = derived_types;
         }
 
         if self.row_count == 0 {
-            // The builder normally sends types with the first batch only. Write them before the
-            // first row of the batch, so `build` does not have to move the rows.
             self.types_in_body = sends_types;
             if sends_types {
-                // Append the type array straight into the body: no intermediate buffer.
                 let types_len = self.types_len();
                 self.body.reserve(types_len);
                 Seq::<WireType, Unknown>::new(self.types.as_slice()).serialize(&mut self.body);
