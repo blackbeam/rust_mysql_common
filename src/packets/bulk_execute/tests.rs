@@ -24,7 +24,9 @@ fn two_rows() -> BulkExecuteRequest {
 fn null_rows(row_count: usize) -> Vec<u8> {
     let mut builder = bulk_builder(2 * 1024 * 1024, 1);
     for _ in 0..row_count {
-        builder.add_row([Param::null()]).unwrap();
+        builder
+            .add_row([Param::null_as(ParamType::VarString)])
+            .unwrap();
     }
     builder.build().unwrap().into_body(1)
 }
@@ -116,20 +118,13 @@ fn rejects_bad_rows() {
         }
     );
 
-    assert_eq!(
-        builder.add_row([Param::uint(1)]).unwrap_err(),
-        BulkExecuteError::CellTypeMismatch {
-            row: 1,
-            column: 0,
-            expected: WireType::new(
-                ColumnType::MYSQL_TYPE_LONGLONG,
-                StmtExecuteParamFlags::empty()
-            ),
-            actual: WireType::new(
-                ColumnType::MYSQL_TYPE_LONGLONG,
-                StmtExecuteParamFlags::UNSIGNED
-            ),
-        }
+    // A different type in the middle of a batch is not an error: the row is returned back and
+    // starts a new binding in the next batch.
+    assert!(
+        builder
+            .add_row([Param::uint(1)])
+            .unwrap()
+            .is_some_and(|row| row == vec![BulkParam::from(Param::uint(1))])
     );
 }
 
@@ -288,12 +283,15 @@ fn reader_recovers_builder_rows() {
 
 #[test]
 fn deserializes_batch_without_types() {
-    let mut builder = bulk_builder(1024, 1).with_types(false);
+    let mut builder = bulk_builder(1024, 1);
     builder.add_row([Param::int(1)]).unwrap();
 
     let request = builder.build().unwrap();
     let types = request.types().to_vec();
-    let bytes = request.into_body(5);
+    let mut bytes = request.into_body(5);
+    // The server keeps the types from the previous batch: drop the array and the flag.
+    bytes.drain(7..9);
+    bytes[5..7].copy_from_slice(&0_u16.to_le_bytes());
 
     let parsed =
         BulkExecuteRequestReader::new(BulkRequestTypes::Known(&types), &mut ParseBuf(&bytes))
@@ -347,9 +345,12 @@ fn reader_reports_header_and_deferred_body_errors() {
     );
 
     let without_types = {
-        let mut builder = bulk_builder(1024, 1).with_types(false);
+        let mut builder = bulk_builder(1024, 1);
         builder.add_row([Param::int(1)]).unwrap();
-        builder.build().unwrap().into_body(1)
+        let mut bytes = builder.build().unwrap().into_body(1);
+        bytes.drain(7..9);
+        bytes[5..7].copy_from_slice(&0_u16.to_le_bytes());
+        bytes
     };
     assert!(
         BulkExecuteRequestReader::new(
@@ -430,11 +431,14 @@ fn reader_iterates_large_batch_without_materializing() {
 
 #[test]
 fn reader_borrows_context_types_when_the_packet_omits_them() {
-    let mut builder = bulk_builder(1024, 1).with_types(false);
+    let mut builder = bulk_builder(1024, 1);
     builder.add_row([Param::int(5)]).unwrap();
     let request = builder.build().unwrap();
     let types = request.types().to_vec();
-    let bytes = request.into_body(7);
+    let mut bytes = request.into_body(7);
+    // The server keeps the types from the previous batch: drop the array and the flag.
+    bytes.drain(7..9);
+    bytes[5..7].copy_from_slice(&0_u16.to_le_bytes());
 
     let parsed =
         BulkExecuteRequestReader::new(BulkRequestTypes::Known(&types), &mut ParseBuf(&bytes))
@@ -500,47 +504,141 @@ fn explicit_types_are_preserved() {
 }
 
 #[test]
-fn with_types_forces_types_on_every_batch() {
-    let mut builder = bulk_builder(1024, 1).with_types(true);
+fn rebinds_types_at_batch_start() {
+    let mut builder = bulk_builder(1024, 1);
 
     builder.add_row([Param::int(1)]).unwrap();
     let first = builder.build().unwrap();
-    builder.add_row([Param::int(2)]).unwrap();
-    let second = builder.build().unwrap();
-
     assert!(
         first
             .flags()
             .contains(StmtBulkExecuteFlags::SEND_TYPES_TO_SERVER)
     );
+    assert_eq!(
+        &first.into_body(1)[7..9],
+        &[ColumnType::MYSQL_TYPE_LONGLONG as u8, 0]
+    );
+
+    // The first row of the next batch has another type: the batch carries the new type array.
+    builder.add_row([Param::bytes(text("abc"))]).unwrap();
+    let second = builder.build().unwrap();
     assert!(
         second
             .flags()
             .contains(StmtBulkExecuteFlags::SEND_TYPES_TO_SERVER)
     );
+    assert_eq!(
+        &second.into_body(1)[7..9],
+        &[ColumnType::MYSQL_TYPE_VAR_STRING as u8, 0]
+    );
+
+    // The same type in the following batch is reused: no type array is sent.
+    builder.add_row([Param::bytes(text("def"))]).unwrap();
+    let third = builder.build().unwrap();
+    assert!(
+        !third
+            .flags()
+            .contains(StmtBulkExecuteFlags::SEND_TYPES_TO_SERVER)
+    );
+    assert_eq!(&third.into_body(1)[7..], &[0x00, 3, b'd', b'e', b'f']);
 }
 
 #[test]
-fn rejects_type_change_between_batches() {
+fn untyped_null_borrows_known_column_types() {
+    let mut builder = bulk_builder(1024, 1);
+    builder.add_row([Param::int(1)]).unwrap();
+
+    // `NULL` without a type is accepted while the column type is known.
+    assert_eq!(builder.add_row([Param::null()]).unwrap(), None);
+
+    let bytes = builder.build().unwrap().into_body(1);
+    assert_eq!(&bytes[7..9], &[ColumnType::MYSQL_TYPE_LONGLONG as u8, 0]);
+    // NONE + int64, then the NULL indicator.
+    assert_eq!(&bytes[18..], &[1]);
+
+    // A batch that starts with the same `NULL` reuses the known binding and sends no types.
+    let mut builder = bulk_builder(1024, 1);
+    builder.add_row([Param::int(1)]).unwrap();
+    builder.build().unwrap();
+    assert_eq!(builder.add_row([Param::null()]).unwrap(), None);
+    let second = builder.build().unwrap();
+    assert!(
+        !second
+            .flags()
+            .contains(StmtBulkExecuteFlags::SEND_TYPES_TO_SERVER)
+    );
+    assert_eq!(&second.into_body(1)[7..], &[1]);
+}
+
+#[test]
+fn untyped_null_requires_known_column_types() {
+    let mut builder = bulk_builder(1024, 1);
+    assert_eq!(
+        builder.add_row([Param::null()]).unwrap_err(),
+        BulkExecuteError::NullWithoutType { row: 0, column: 0 }
+    );
+
+    let mut builder = bulk_builder(1024, 2);
+    assert_eq!(
+        builder.add_row([Param::int(1), Param::null()]).unwrap_err(),
+        BulkExecuteError::NullWithoutType { row: 0, column: 1 }
+    );
+}
+
+#[test]
+fn untyped_null_cannot_borrow_across_a_new_binding() {
+    let mut builder = bulk_builder(1024, 2);
+    builder
+        .add_row([Param::int(1), Param::bytes(text("abc"))])
+        .unwrap();
+    builder.build().unwrap();
+
+    // The first row of the next batch changes the first column, so the binding is replaced and
+    // the `NULL` column has no type to borrow.
+    assert_eq!(
+        builder
+            .add_row([Param::bytes(text("xyz")), Param::null()])
+            .unwrap_err(),
+        BulkExecuteError::NullWithoutType { row: 0, column: 1 }
+    );
+
+    // With an explicit type the new binding is accepted.
+    assert_eq!(
+        builder
+            .add_row([
+                Param::bytes(text("xyz")),
+                Param::null_as(ParamType::VarString)
+            ])
+            .unwrap(),
+        None
+    );
+}
+
+#[test]
+fn type_change_in_the_middle_of_a_batch_returns_the_row() {
     let mut builder = bulk_builder(1024, 1);
 
     builder.add_row([Param::int(1)]).unwrap();
-    builder.build().unwrap();
+    let returned = builder
+        .add_row([Param::bytes(text("abc"))])
+        .unwrap()
+        .expect("row with other types must be returned back");
 
+    // The current batch keeps the int row and its type array.
+    let first = builder.build().unwrap();
+    assert_eq!(first.row_count(), 1);
+
+    // The returned row becomes the first row of the next batch and establishes a new binding.
+    assert_eq!(builder.add_row(returned).unwrap(), None);
+    let second = builder.build().unwrap();
+    assert!(
+        second
+            .flags()
+            .contains(StmtBulkExecuteFlags::SEND_TYPES_TO_SERVER)
+    );
     assert_eq!(
-        builder.add_row([Param::uint(2)]).unwrap_err(),
-        BulkExecuteError::CellTypeMismatch {
-            row: 0,
-            column: 0,
-            expected: WireType::new(
-                ColumnType::MYSQL_TYPE_LONGLONG,
-                StmtExecuteParamFlags::empty()
-            ),
-            actual: WireType::new(
-                ColumnType::MYSQL_TYPE_LONGLONG,
-                StmtExecuteParamFlags::UNSIGNED
-            ),
-        }
+        &second.into_body(1)[7..9],
+        &[ColumnType::MYSQL_TYPE_VAR_STRING as u8, 0]
     );
 }
 
@@ -567,15 +665,6 @@ fn rejects_header_larger_than_packet() {
         BulkExecuteError::PacketSizeTooSmall {
             needed: 9,
             limit: 8
-        }
-    );
-
-    let mut builder = bulk_builder(6, 1).with_types(false);
-    assert_eq!(
-        builder.add_row([Param::int(1)]).unwrap_err(),
-        BulkExecuteError::PacketSizeTooSmall {
-            needed: 7,
-            limit: 6
         }
     );
 }
@@ -796,51 +885,23 @@ fn builder_validates_params() {
 }
 
 #[test]
-fn with_types_after_rows_resyncs_body() {
-    let mut builder = bulk_builder(1024, 1);
-    builder.add_row([Param::int(1)]).unwrap();
-    builder = builder.with_types(false);
-    let bytes = builder.build().unwrap().into_body(1);
-    assert_eq!(bytes.len(), 7 + 9);
-    assert_eq!(&bytes[7..], &[0x00, 1, 0, 0, 0, 0, 0, 0, 0]);
-
-    let mut builder = bulk_builder(1024, 1);
-    builder.add_row([Param::int(1)]).unwrap();
+fn budget_reserves_the_type_array_when_a_batch_rebinds_types() {
+    // A tiny row takes 9 bytes with the type array (7 + 2 + 2) and 9 bytes without it
+    // (7 + 2), so both batches fit into `17 - 1`.
+    let mut builder = bulk_builder(17, 1);
+    let tiny = Param::int(1).as_type(ParamType::Tiny).unwrap();
+    builder.add_row([tiny.clone()]).unwrap();
     builder.build().unwrap();
-    builder.add_row([Param::int(2)]).unwrap();
-    builder = builder.with_types(true);
-    let bytes = builder.build().unwrap().into_body(1);
-    assert_eq!(bytes.len(), 7 + 2 + 9);
-    assert_eq!(&bytes[7..9], &[ColumnType::MYSQL_TYPE_LONGLONG as u8, 0]);
-    assert_eq!(&bytes[9..], &[0x00, 2, 0, 0, 0, 0, 0, 0, 0]);
-}
-
-#[test]
-fn budget_reserves_the_type_array_after_layout_changes() {
-    // `with_types(true)` after a row was encoded without the type array: `body` holds
-    // 7 + 9 = 16 bytes and the type array still has to be added, so 16 + 2 = 18 > 17.
-    let mut builder = bulk_builder(17, 1).with_types(false);
-    builder.add_row([Param::int(1)]).unwrap();
-    let mut builder = builder.with_types(true);
-    assert_eq!(
-        builder.add_row([Param::int(2)]).unwrap_err(),
-        BulkExecuteError::PacketSizeTooSmall {
-            needed: 18,
-            limit: 17,
-        }
-    );
-
-    // The first row of the next batch reserves the same bytes: 7 + 2 = 9 for the fixed part,
-    // so a 9-byte row needs 18 bytes even though it would fit without the type array.
-    let mut builder = bulk_builder(17, 1).with_types(false);
-    builder.add_row([Param::int(1)]).unwrap();
+    assert_eq!(builder.add_row([tiny]).unwrap(), None);
     builder.build().unwrap();
-    let mut builder = builder.with_types(true);
+
+    // The first row of the next batch changes the type, so the batch needs the type array:
+    // 7 + 2 + 1 + 8 = 18 > 16.
     assert_eq!(
-        builder.add_row([Param::int(2)]).unwrap_err(),
+        builder.add_row([Param::int(1)]).unwrap_err(),
         BulkExecuteError::RowTooLarge {
             needed: 18,
-            limit: 17,
+            limit: 17
         }
     );
 }

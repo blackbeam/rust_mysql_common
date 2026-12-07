@@ -27,7 +27,7 @@ use crate::{
         },
         unexpected_buf_eof,
     },
-    param::{Param, ParamData, ParamKind, ServerFlavor},
+    param::{Param, ParamData, ParamKind, ParamType, ServerFlavor},
     proto::MySerialize,
     value::Value,
 };
@@ -62,13 +62,11 @@ pub enum BulkExecuteError {
         actual: usize,
     },
 
-    #[error("row {row}, parameter {column}: expected {expected:?}, got {actual:?}")]
-    CellTypeMismatch {
-        row: usize,
-        column: usize,
-        expected: WireType,
-        actual: WireType,
-    },
+    #[error(
+        "row {row}, parameter {column}: NULL has no explicit wire type and the column types are \
+         not known yet; use `Param::null_as`"
+    )]
+    NullWithoutType { row: usize, column: usize },
 
     #[error("row {row}, parameter {column}: field `{field}` is invalid")]
     InvalidParam {
@@ -153,6 +151,17 @@ impl<'a> BulkParam<'a> {
         }
     }
 
+    /// `true` for a `NULL` parameter without an explicit wire type.
+    ///
+    /// Such a parameter borrows the column type from the current binding and therefore cannot
+    /// establish the binding itself.
+    fn is_untyped_null(&self) -> bool {
+        match self {
+            Self::Value(param) => param.param_type() == Some(ParamType::Null),
+            Self::Default(kind) | Self::Ignore(kind) => *kind == ParamKind::Typed(ParamType::Null),
+        }
+    }
+
     pub(crate) fn indicator(&self) -> MariadbBulkIndicator {
         match self {
             Self::Value(param) if param.data().is_null() => {
@@ -223,6 +232,9 @@ impl BulkExecuteRequest {
     }
 
     /// Consumes the request and returns the complete command body with the given statement id.
+    ///
+    /// `stmt_id` must be the id of the statement this request was built for; the request itself
+    /// does not store it.
     pub fn into_body(mut self, stmt_id: u32) -> Vec<u8> {
         self.body[1..5].copy_from_slice(&stmt_id.to_le_bytes());
         self.body
@@ -486,20 +498,40 @@ fn bulk_error(error: BulkExecuteError) -> io::Error {
 /// Builder for [`BulkExecuteRequest`].
 ///
 /// Rows are encoded immediately into an internal command buffer. A row that does not fit into
-/// `max_allowed_packet` is returned back, so the caller can build the current batch and continue
-/// with the returned row.
+/// `max_allowed_packet` or changes the type binding is returned back, so the caller can build
+/// the current batch and continue with the returned row.
+///
+/// Rows with the same types should be kept together in the stream: every type change starts
+/// a new batch that carries the type array, so grouping rows with equal types is the most
+/// efficient way to use the builder.
+///
+/// # Contract
+///
+/// The builder is tied to one prepared statement and manages the parameter types of the
+/// statement itself. If a batch is not sent or is rejected by the server, or the batches
+/// arrive out of order, the type state of the statement is undefined.
+///
+/// # Errors
+///
+/// A `NULL` without an explicit type borrows the column type from the current binding and is
+/// accepted only while that binding is reused. In a row that establishes a new binding (the
+/// first row of the first batch or a row whose other types differ) every `NULL` must use
+/// [`Param::null_as`] (or any typed parameter); otherwise
+/// [`BulkExecuteError::NullWithoutType`] is returned.
 #[derive(Debug, Clone)]
 pub struct BulkExecuteRequestBuilder {
     max_allowed_packet: usize,
     /// Fixed statement arity; `types` remains empty until the first accepted row supplies it.
     num_params: u16,
     flags: StmtBulkExecuteFlags,
-    send_types: Option<bool>,
     body: Vec<u8>,
+    /// Current parameter binding; empty until the first accepted row establishes it.
     types: Vec<WireType>,
     row_count: usize,
+    /// The type array is part of the body of the current batch.
     types_in_body: bool,
-    first_batch: bool,
+    /// The batch being assembled must carry the type array (`SEND_TYPES_TO_SERVER`).
+    send_types: bool,
 }
 
 impl BulkExecuteRequestBuilder {
@@ -512,12 +544,11 @@ impl BulkExecuteRequestBuilder {
             max_allowed_packet,
             num_params,
             flags: StmtBulkExecuteFlags::empty(),
-            send_types: None,
             body: Self::header(),
             types: Vec::new(),
             row_count: 0,
             types_in_body: false,
-            first_batch: true,
+            send_types: false,
         }
     }
 
@@ -535,49 +566,12 @@ impl BulkExecuteRequestBuilder {
         self
     }
 
-    /// Forces sending (or not sending) parameter types with a batch.
-    ///
-    /// By default types are sent with the first batch only: the server remembers them for the
-    /// statement.
-    ///
-    /// The setting participates in the `max_allowed_packet` budget: while types are being sent,
-    /// `2 * arity` bytes are reserved for them at `add_row` time. Call this method before adding
-    /// rows to the batch (or right after [`BulkExecuteRequestBuilder::build`]). Changing it after
-    /// rows were added is allowed, but the budget for those rows was computed with the previous
-    /// setting, so the next [`BulkExecuteRequestBuilder::add_row`] or
-    /// [`BulkExecuteRequestBuilder::build`] may return
-    /// [`BulkExecuteError::PacketSizeTooSmall`] (when types are turned on) or just produce a
-    /// smaller packet (when types are turned off).
-    pub fn with_types(mut self, with_types: bool) -> Self {
-        self.send_types = Some(with_types);
-        self
-    }
-
     pub fn has_rows(&self) -> bool {
         self.row_count != 0
     }
 
     pub fn row_count(&self) -> usize {
         self.row_count
-    }
-
-    fn sends_types(&self) -> bool {
-        self.send_types.unwrap_or(self.first_batch)
-    }
-
-    /// Difference between the type array currently stored in `body` and the one [`Self::build`]
-    /// will produce for this batch.
-    ///
-    /// The array is written into `body` together with the first row of a batch, so the
-    /// adjustment is non-zero only before that row and right after [`Self::with_types`] changes
-    /// the target layout. In the common case it is zero and the batch size is just `body.len()`.
-    fn type_section_adjustment(&self) -> i128 {
-        let section = 2 * i128::from(self.num_params);
-        match (self.sends_types(), self.types_in_body) {
-            (true, false) => section,
-            (false, true) => -section,
-            _ => 0,
-        }
     }
 
     /// Size of the encoded type array.
@@ -590,48 +584,22 @@ impl BulkExecuteRequestBuilder {
         self.max_allowed_packet.saturating_sub(1)
     }
 
-    /// Writes the type array right after the header of an already encoded batch.
-    ///
-    /// The encoded rows are shifted to the right to make room. This path is taken only when
-    /// [`Self::with_types`] turned the types on after the rows were encoded without them; in the
-    /// common case the array is written together with the first row by [`Self::add_row`].
-    fn insert_types_after_header(&self, body: &mut Vec<u8>) -> Result<(), BulkExecuteError> {
-        let types_len = self.types_len();
-        let needed = body.len() as u128 + types_len as u128;
-        if needed > self.packet_limit() as u128 {
-            return Err(BulkExecuteError::PacketSizeTooSmall {
-                needed: needed.min(usize::MAX as u128) as usize,
-                limit: self.max_allowed_packet,
-            });
-        }
-
-        body.reserve(types_len);
-        let rows_start = body.len();
-        body.resize(rows_start + types_len, 0);
-        body.copy_within(7..rows_start, 7 + types_len);
-        let mut type_slots = &mut body[7..7 + types_len];
-        for &wire_type in &self.types {
-            let (slot, rest) = type_slots.split_at_mut(2);
-            slot.copy_from_slice(&wire_type.as_bytes());
-            type_slots = rest;
-        }
-        debug_assert!(type_slots.is_empty());
-
-        Ok(())
-    }
-
     /// Adds a row of parameters.
     ///
-    /// Returns the row back if adding it would exceed `max_allowed_packet`: build the current
-    /// batch and add the returned row to the next one. The row is encoded immediately, so it does
-    /// not need to outlive this call.
+    /// Returns the row back if it does not belong to the current batch: the row would exceed
+    /// `max_allowed_packet` (build the current batch and add the row to the next one) or its
+    /// parameter types differ from the types of the current batch (the next batch establishes a
+    /// new binding and sends the new type array). The row is encoded immediately, so it does not
+    /// need to outlive this call.
     ///
     /// Values are validated like in [`StmtExecuteRequestBuilder::add_param`]: out-of-range
     /// temporal fields and time zone offsets that do not fit the wire format are rejected with
     /// [`BulkExecuteError::InvalidParam`].
     ///
-    /// Values can be passed directly because [`Param`] implements `Into<BulkParam>`. NULL values
-    /// must use the same wire type as other rows of the column, e.g. [`Param::null_as`].
+    /// Values can be passed directly because [`Param`] implements `Into<BulkParam>`. A `NULL`
+    /// without an explicit type ([`Param::null`]) borrows the column type from the current
+    /// binding; in a row that establishes a new binding (the first row of the first batch or a
+    /// row whose other types differ) use [`Param::null_as`] instead.
     /// `DEFAULT`/`IGNORE` parameters need a type for the type array; use
     /// [`BulkParam::default_as`] and [`BulkParam::ignore_as`] with a
     /// [`ParamType`](crate::param::ParamType) or an explicit [`ParamKind`].
@@ -663,30 +631,51 @@ impl BulkExecuteRequestBuilder {
             });
         }
 
-        // Column wire types. They are derived from the row only until the builder learns them;
-        // later rows are checked against the stored ones without allocating.
-        let derived_types = self.types.is_empty().then(|| {
-            params
-                .iter()
-                .map(|param| param.wire_type())
-                .collect::<Vec<_>>()
-        });
-        let column_types: &[WireType] = match &derived_types {
+        let batch_start = self.row_count == 0;
+        let mut new_binding: Option<Vec<WireType>> = None;
+
+        if self.types.is_empty() {
+            let mut types = Vec::with_capacity(params.len());
+            for (column, param) in params.iter().enumerate() {
+                if param.is_untyped_null() {
+                    return Err(BulkExecuteError::NullWithoutType {
+                        row: self.row_count,
+                        column,
+                    });
+                }
+                types.push(param.wire_type());
+            }
+            new_binding = Some(types);
+        } else {
+            let changed = params.iter().enumerate().any(|(column, param)| {
+                !param.is_untyped_null() && param.wire_type() != self.types[column]
+            });
+
+            if changed {
+                if !batch_start {
+                    // The row belongs to the next batch, where it starts a new binding.
+                    return Ok(Some(params));
+                }
+
+                let mut types = Vec::with_capacity(params.len());
+                for (column, param) in params.iter().enumerate() {
+                    if param.is_untyped_null() {
+                        // The previous binding is replaced, so the column type is unknown.
+                        return Err(BulkExecuteError::NullWithoutType {
+                            row: self.row_count,
+                            column,
+                        });
+                    }
+                    types.push(param.wire_type());
+                }
+                new_binding = Some(types);
+            }
+        }
+
+        let column_types: &[WireType] = match &new_binding {
             Some(types) => types,
             None => &self.types,
         };
-
-        for (column, (param, &expected)) in params.iter().zip(column_types).enumerate() {
-            let actual = param.wire_type();
-            if actual != expected {
-                return Err(BulkExecuteError::CellTypeMismatch {
-                    row: self.row_count,
-                    column,
-                    expected,
-                    actual,
-                });
-            }
-        }
 
         for (column, param) in params.iter().enumerate() {
             let BulkParam::Value(param) = param else {
@@ -721,16 +710,14 @@ impl BulkExecuteRequestBuilder {
             }
         }
 
-        let sends_types = self.sends_types();
-
         // Size of the batch as `build` would emit it, before this row: the encoded part plus the
-        // type array the target layout adds or drops. Widened beyond `usize` so that the sum
-        // cannot overflow on 32-bit targets.
-        let fixed_len = self.body.len() as i128 + self.type_section_adjustment();
-        debug_assert!(
-            fixed_len >= 0,
-            "type array accounting is inconsistent with the encoded body"
-        );
+        // type array this row adds when it establishes a new binding.
+        let fixed_len = self.body.len() as i128
+            + if new_binding.is_some() || (self.send_types && !self.types_in_body) {
+                2 * i128::from(self.num_params)
+            } else {
+                0
+            };
         let packet_limit = self.packet_limit() as i128;
 
         if fixed_len > packet_limit {
@@ -740,8 +727,11 @@ impl BulkExecuteRequestBuilder {
             });
         }
 
+        // Once a non-empty batch has no room for this row, hand it back immediately so the caller
+        // can flush the current batch.
         let mut packet_len = fixed_len;
         let mut row_exceeds_packet = false;
+
         for (param, &wire_type) in params.iter().zip(column_types) {
             packet_len =
                 packet_len.saturating_add(1 + param.inline_len(wire_type.column_type()) as i128);
@@ -760,18 +750,19 @@ impl BulkExecuteRequestBuilder {
             });
         }
 
-        // Adopt types when row is accepted.
-        if let Some(derived_types) = derived_types {
-            self.types = derived_types;
+        // Adopt the binding when the row is accepted; the type array is written together with
+        // the first row of the batch.
+        if let Some(types) = new_binding {
+            self.types = types;
+            self.send_types = true;
+            self.types_in_body = false;
         }
 
-        if self.row_count == 0 {
-            self.types_in_body = sends_types;
-            if sends_types {
-                let types_len = self.types_len();
-                self.body.reserve(types_len);
-                Seq::<WireType, Unknown>::new(self.types.as_slice()).serialize(&mut self.body);
-            }
+        if self.row_count == 0 && self.send_types {
+            self.types_in_body = true;
+            let types_len = self.types_len();
+            self.body.reserve(types_len);
+            Seq::<WireType, Unknown>::new(self.types.as_slice()).serialize(&mut self.body);
         }
 
         for (param, wire_type) in params.iter().zip(&self.types) {
@@ -790,7 +781,9 @@ impl BulkExecuteRequestBuilder {
 
     /// Builds a batch from the rows added so far.
     ///
-    /// The builder can be reused for the next batch of the same statement.
+    /// The builder can be reused for the next batch of the same statement. Batches must be sent
+    /// in the order they are built and for the same statement; see the contract in the
+    /// [`BulkExecuteRequestBuilder`] documentation.
     pub fn build(&mut self) -> Result<BulkExecuteRequest, BulkExecuteError> {
         if self.num_params == 0 {
             return Err(BulkExecuteError::NoParams);
@@ -799,23 +792,10 @@ impl BulkExecuteRequestBuilder {
             return Err(BulkExecuteError::NoRows);
         }
 
-        let sends_types = self.sends_types();
         let mut body = mem::take(&mut self.body);
 
-        if sends_types && !self.types_in_body {
-            if let Err(err) = self.insert_types_after_header(&mut body) {
-                self.body = body;
-                return Err(err);
-            }
-        } else if !sends_types && self.types_in_body {
-            // `types_in_body` means the type array was written right after the header.
-            let types_len = self.types_len();
-            debug_assert!(body.len() >= 7 + types_len);
-            body.drain(7..7 + types_len);
-        }
-
         let mut flags = self.flags;
-        if sends_types {
+        if self.send_types {
             flags.insert(StmtBulkExecuteFlags::SEND_TYPES_TO_SERVER);
         } else {
             flags.remove(StmtBulkExecuteFlags::SEND_TYPES_TO_SERVER);
@@ -834,7 +814,7 @@ impl BulkExecuteRequestBuilder {
         self.body = Self::header();
         self.row_count = 0;
         self.types_in_body = false;
-        self.first_batch = false;
+        self.send_types = false;
 
         Ok(request)
     }
