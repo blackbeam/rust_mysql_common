@@ -377,9 +377,13 @@ impl<'a> Param<'a> {
 
     /// Escape hatch: the bytes are written to the values section as is.
     ///
-    /// `value` must already be encoded exactly as the server expects for `wire_type`,
-    /// including the length prefix for strings and temporal types. Long data is not supported
-    /// for raw parameters: a chunk boundary would be ambiguous.
+    /// `value` must already be encoded exactly as the server expects for `wire_type`: strings
+    /// and temporal values are prefixed with their length, which the server reads as a
+    /// length-encoded integer.
+    ///
+    /// It only checks that the declared size matches the bytes and reports a mismatch as
+    /// [`BulkExecuteError::InvalidRawValue`](crate::packets::bulk_execute::BulkExecuteError::InvalidRawValue).
+    /// Long data is not supported for raw parameters.
     pub fn raw(wire_type: WireType, value: impl Into<Cow<'a, [u8]>>) -> Self {
         Self {
             data: ParamData::Bytes(value.into()),

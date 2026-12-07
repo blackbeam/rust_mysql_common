@@ -793,6 +793,73 @@ fn trailing_params_bytes() -> io::Error {
     )
 }
 
+/// Canonical lengths of temporal values in the client→server parameter encoding.
+///
+/// The server reads the length as a length-encoded integer and accepts non-canonical values
+/// (e.g. a `DATE` of length 1 becomes a zero date, extra bytes are skipped), but the builders
+/// only accept the canonical form that matches the result-set encoding.
+fn is_canonical_temporal_len(column_type: ColumnType, len: u8) -> bool {
+    match column_type {
+        ColumnType::MYSQL_TYPE_DATE | ColumnType::MYSQL_TYPE_NEWDATE => matches!(len, 0 | 4),
+        ColumnType::MYSQL_TYPE_TIMESTAMP | ColumnType::MYSQL_TYPE_DATETIME => {
+            matches!(len, 0 | 4 | 7 | 11 | 13)
+        }
+        ColumnType::MYSQL_TYPE_TIME => matches!(len, 0 | 8 | 12),
+        _ => false,
+    }
+}
+
+/// Computes how many bytes a parameter value takes in the wire encoding of `column_type`.
+///
+/// Unlike [`eat_param_value`], the value itself is not validated: for variable-size types only
+/// the length prefix is read (as a length-encoded integer, like the server does). This is used
+/// to embed raw parameters as is: as long as `data` matches the returned size exactly, the
+/// builder does not inspect the contents.
+pub(crate) fn param_value_len(column_type: ColumnType, data: &[u8]) -> io::Result<usize> {
+    let mut buf = ParseBuf(data);
+
+    let ok = match column_type {
+        ColumnType::MYSQL_TYPE_TINY => buf.checked_eat(1).is_some(),
+        ColumnType::MYSQL_TYPE_SHORT | ColumnType::MYSQL_TYPE_YEAR => buf.checked_eat(2).is_some(),
+        ColumnType::MYSQL_TYPE_LONG | ColumnType::MYSQL_TYPE_INT24 => buf.checked_eat(4).is_some(),
+        ColumnType::MYSQL_TYPE_LONGLONG => buf.checked_eat(8).is_some(),
+        ColumnType::MYSQL_TYPE_FLOAT => buf.checked_eat(4).is_some(),
+        ColumnType::MYSQL_TYPE_DOUBLE => buf.checked_eat(8).is_some(),
+        ColumnType::MYSQL_TYPE_TIMESTAMP
+        | ColumnType::MYSQL_TYPE_DATE
+        | ColumnType::MYSQL_TYPE_NEWDATE
+        | ColumnType::MYSQL_TYPE_DATETIME
+        | ColumnType::MYSQL_TYPE_TIME
+        | ColumnType::MYSQL_TYPE_STRING
+        | ColumnType::MYSQL_TYPE_VAR_STRING
+        | ColumnType::MYSQL_TYPE_VARCHAR
+        | ColumnType::MYSQL_TYPE_BLOB
+        | ColumnType::MYSQL_TYPE_TINY_BLOB
+        | ColumnType::MYSQL_TYPE_MEDIUM_BLOB
+        | ColumnType::MYSQL_TYPE_LONG_BLOB
+        | ColumnType::MYSQL_TYPE_DECIMAL
+        | ColumnType::MYSQL_TYPE_NEWDECIMAL
+        | ColumnType::MYSQL_TYPE_JSON
+        | ColumnType::MYSQL_TYPE_ENUM
+        | ColumnType::MYSQL_TYPE_SET
+        | ColumnType::MYSQL_TYPE_BIT
+        | ColumnType::MYSQL_TYPE_GEOMETRY
+        | ColumnType::MYSQL_TYPE_VECTOR => buf.checked_eat_lenenc_str().is_some(),
+        _ => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("unsupported parameter type: {column_type:?}"),
+            ));
+        }
+    };
+
+    if !ok {
+        return Err(unexpected_buf_eof());
+    }
+
+    Ok(data.len() - buf.len())
+}
+
 /// Consumes one parameter value and returns its wire bytes.
 pub(crate) fn eat_param_value<'de>(
     column_type: ColumnType,
@@ -812,7 +879,15 @@ pub(crate) fn eat_param_value<'de>(
         | ColumnType::MYSQL_TYPE_NEWDATE
         | ColumnType::MYSQL_TYPE_DATETIME
         | ColumnType::MYSQL_TYPE_TIME => match buf.checked_eat_u8() {
-            Some(len) => buf.checked_eat(len as usize).is_some(),
+            Some(len) if is_canonical_temporal_len(column_type, len) => {
+                buf.checked_eat(len as usize).is_some()
+            }
+            Some(len) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("invalid length {len} of a {column_type:?} parameter value"),
+                ));
+            }
             None => false,
         },
         ColumnType::MYSQL_TYPE_STRING

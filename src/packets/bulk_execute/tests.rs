@@ -829,6 +829,36 @@ fn builder_validates_raw_values() {
 }
 
 #[test]
+fn builder_accepts_raw_temporal_values_with_any_length() {
+    let date = WireType::new(ColumnType::MYSQL_TYPE_DATE, StmtExecuteParamFlags::empty());
+    let date4 = [0xe8, 0x07, 0x01, 0x0f];
+
+    // The length is read as a length-encoded integer and the value itself is not inspected,
+    // so non-canonical lengths are written as is.
+    for value in [
+        vec![0x00],
+        vec![0x01, 0x2a],
+        vec![0x04, date4[0], date4[1], date4[2], date4[3]],
+        vec![0xfc, 0x04, 0x00, date4[0], date4[1], date4[2], date4[3]],
+    ] {
+        let mut builder = bulk_builder(1024, 1);
+        assert_eq!(builder.add_row([Param::raw(date, value)]).unwrap(), None);
+    }
+
+    // The declared length must match the raw bytes exactly.
+    for value in [
+        vec![0x04, 0x01],
+        vec![0x05, date4[0], date4[1], date4[2], date4[3]],
+    ] {
+        let mut builder = bulk_builder(1024, 1);
+        assert_eq!(
+            builder.add_row([Param::raw(date, value)]).unwrap_err(),
+            BulkExecuteError::InvalidRawValue { row: 0, column: 0 }
+        );
+    }
+}
+
+#[test]
 fn builder_validates_params() {
     let mut builder = bulk_builder(1024, 1);
     assert_eq!(

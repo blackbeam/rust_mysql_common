@@ -32,7 +32,7 @@ use crate::{
     value::Value,
 };
 
-use super::stmt_execute::eat_param_value;
+use super::stmt_execute::{eat_param_value, param_value_len};
 
 define_header!(
     ComStmtBulkExecuteHeader,
@@ -701,8 +701,7 @@ impl BulkExecuteRequestBuilder {
             let ParamData::Bytes(data) = value.data() else {
                 continue;
             };
-            let mut raw = ParseBuf(data);
-            if eat_param_value(wire_type.column_type(), &mut raw).is_err() || !raw.is_empty() {
+            if param_value_len(wire_type.column_type(), data).ok() != Some(data.len()) {
                 return Err(BulkExecuteError::InvalidRawValue {
                     row: self.row_count,
                     column,

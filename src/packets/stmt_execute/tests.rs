@@ -423,3 +423,65 @@ fn structural_command_roundtrip() {
     );
     assert_eq!(serialize(&command), body);
 }
+
+#[test]
+fn rejects_non_canonical_temporal_parameter_lengths() {
+    let date = ColumnType::MYSQL_TYPE_DATE;
+    let datetime = ColumnType::MYSQL_TYPE_DATETIME;
+    let time = ColumnType::MYSQL_TYPE_TIME;
+
+    // A length-encoded prefix of the 4-byte date: the server reads 4, the builders reject it
+    // instead of reading 252 bytes.
+    let lenenc = [0xfc, 0x04, 0x00, 0xe8, 0x07, 0x01, 0x0f];
+    assert_eq!(
+        eat_param_value(date, &mut ParseBuf(&lenenc))
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::InvalidData
+    );
+
+    for (column_type, value) in [
+        (date, &[0x01, 0x2a][..]),
+        (date, &[0x05, 0xe8, 0x07, 0x01, 0x0f, 0x00][..]),
+        (datetime, &[0x05, 0xe8, 0x07, 0x01, 0x0f, 0x00][..]),
+        (time, &[0x09, 0, 0, 0, 0, 0, 0, 0, 0, 0][..]),
+    ] {
+        assert_eq!(
+            eat_param_value(column_type, &mut ParseBuf(value))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData,
+            "{column_type:?}"
+        );
+    }
+
+    let date4 = [0x04, 0xe8, 0x07, 0x01, 0x0f];
+    assert_eq!(
+        eat_param_value(date, &mut ParseBuf(&date4)).unwrap(),
+        &date4
+    );
+
+    let datetime13 = [
+        0x0d, 0xe8, 0x07, 0x01, 0x0f, 0x0a, 0x1e, 0x00, 0x40, 0xe2, 0x01, 0x00, 0x20, 0xfe,
+    ];
+    assert_eq!(
+        eat_param_value(datetime, &mut ParseBuf(&datetime13)).unwrap(),
+        &datetime13
+    );
+
+    let time12 = [
+        0x0c, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x02, 0x03, 0x40, 0xe2, 0x01, 0x00,
+    ];
+    assert_eq!(
+        eat_param_value(time, &mut ParseBuf(&time12)).unwrap(),
+        &time12
+    );
+
+    // A truncated value still reports EOF.
+    assert_eq!(
+        eat_param_value(date, &mut ParseBuf(&[0x04, 0x01]))
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::UnexpectedEof
+    );
+}
