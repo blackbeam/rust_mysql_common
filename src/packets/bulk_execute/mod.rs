@@ -252,7 +252,8 @@ pub enum BulkRequestTypes<'a> {
 
     /// Use when types are known.
     ///
-    /// If `SEND_TYPES_TO_SERVER` is set, the types given here are ignored.
+    /// If `SEND_TYPES_TO_SERVER` is set, the slice length
+    /// is used as `num_params` and the types are ignored.
     Known(&'a [WireType]),
 }
 
@@ -298,9 +299,6 @@ impl<'a> BulkExecuteRequestReader<'a> {
     }
 
     /// Iterates through rows.
-    ///
-    /// Row boundaries are found while scanning the encoded cells. Malformed row data is reported
-    /// as an error item, after which the iterator stops.
     pub fn rows(&self) -> BulkExecuteRows<'a, '_> {
         BulkExecuteRows {
             types: &self.types,
@@ -312,8 +310,6 @@ impl<'a> BulkExecuteRequestReader<'a> {
 }
 
 /// Iterator over the rows of a [`BulkExecuteRequestReader`].
-///
-/// This iterator validates the row data.
 #[derive(Debug, Clone)]
 pub struct BulkExecuteRows<'data, 'types> {
     types: &'types [WireType],
@@ -335,7 +331,7 @@ impl<'data, 'types> Iterator for BulkExecuteRows<'data, 'types> {
         let mut buf = ParseBuf(row_bytes);
 
         for (column, &wire_type) in self.types.iter().enumerate() {
-            if let Err(err) = parse_bulk_param(wire_type, &mut buf, row_index, column) {
+            if let Err(err) = parse_bulk_param_view(wire_type, &mut buf, row_index, column) {
                 self.failed = true;
                 return Some(Err(err));
             }
@@ -372,7 +368,7 @@ pub struct BulkExecuteRow<'data, 'types> {
 }
 
 impl<'data> Iterator for BulkExecuteRow<'data, '_> {
-    type Item = BulkParam<'data>;
+    type Item = BulkParamView<'data>;
 
     fn next(&mut self) -> Option<Self::Item> {
         if self.column == self.types.len() {
@@ -382,13 +378,84 @@ impl<'data> Iterator for BulkExecuteRow<'data, '_> {
         let column = self.column;
         self.column += 1;
         Some(
-            parse_bulk_param(self.types[column], &mut self.buf, self.row_index, column)
-                .expect("BulkExecuteRows validated the row before yielding it"),
+            parse_bulk_param_view(self.types[column], &mut self.buf, self.row_index, column)
+                .expect("BulkExecuteRows validated the row boundaries before yielding it"),
         )
     }
 }
 
 impl std::iter::FusedIterator for BulkExecuteRow<'_, '_> {}
+
+/// Unchecked cell of a bulk-execute row.
+///
+/// The reader does not interpret parameter values. Use [`BulkParamView::validate`] to check the
+/// value and convert it into a [`BulkParam`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BulkParamView<'data> {
+    indicator: MariadbBulkIndicator,
+    wire_type: WireType,
+    data: &'data [u8],
+    row: usize,
+    column: usize,
+}
+
+impl<'data> BulkParamView<'data> {
+    /// Indicator that tells whether the cell is a value, `NULL`, `DEFAULT` or `IGNORE`.
+    pub fn indicator(&self) -> MariadbBulkIndicator {
+        self.indicator
+    }
+
+    /// Wire type of the cell.
+    pub fn wire_type(&self) -> WireType {
+        self.wire_type
+    }
+
+    /// Raw value bytes; empty for `NULL`, `DEFAULT` and `IGNORE`.
+    pub fn data(&self) -> &'data [u8] {
+        self.data
+    }
+
+    /// Index of the row the cell belongs to.
+    pub fn row(&self) -> usize {
+        self.row
+    }
+
+    /// Index of the column the cell belongs to.
+    pub fn column(&self) -> usize {
+        self.column
+    }
+
+    /// Validates the raw value and returns the corresponding [`BulkParam`].
+    ///
+    /// Values are written back as is: the check only makes sure that the bytes are a well-formed
+    /// value of the cell's wire type.
+    pub fn validate(&self) -> io::Result<BulkParam<'data>> {
+        match self.indicator {
+            MariadbBulkIndicator::BULK_INDICATOR_NONE => {
+                let mut buf = ParseBuf(self.data);
+                if eat_param_value(self.wire_type.column_type(), &mut buf).is_err()
+                    || !buf.is_empty()
+                {
+                    return Err(bulk_error(BulkExecuteError::InvalidRawValue {
+                        row: self.row,
+                        column: self.column,
+                    }));
+                }
+
+                Ok(BulkParam::Value(Param::raw(self.wire_type, self.data)))
+            }
+            MariadbBulkIndicator::BULK_INDICATOR_NULL => {
+                Ok(BulkParam::Value(Param::raw_null(self.wire_type)))
+            }
+            MariadbBulkIndicator::BULK_INDICATOR_DEFAULT => {
+                Ok(BulkParam::Default(ParamKind::Raw(self.wire_type)))
+            }
+            MariadbBulkIndicator::BULK_INDICATOR_IGNORE => {
+                Ok(BulkParam::Ignore(ParamKind::Raw(self.wire_type)))
+            }
+        }
+    }
+}
 
 fn read_bulk_execute_request<'de>(
     type_info: BulkRequestTypes<'de>,
@@ -455,12 +522,12 @@ fn read_bulk_execute_request<'de>(
     })
 }
 
-fn parse_bulk_param<'de>(
+fn parse_bulk_param_view<'de>(
     wire_type: WireType,
     buf: &mut ParseBuf<'de>,
     row: usize,
     column: usize,
-) -> io::Result<BulkParam<'de>> {
+) -> io::Result<BulkParamView<'de>> {
     let indicator_byte = buf.checked_eat_u8().ok_or_else(unexpected_buf_eof)?;
     let indicator = MariadbBulkIndicator::try_from(indicator_byte).map_err(|_| {
         bulk_error(BulkExecuteError::UnknownIndicator {
@@ -468,27 +535,22 @@ fn parse_bulk_param<'de>(
         })
     })?;
 
-    match indicator {
+    // The value is not validated: only its size is computed so that the next cell can be found.
+    let data = match indicator {
         MariadbBulkIndicator::BULK_INDICATOR_NONE => {
-            let raw = eat_param_value(wire_type.column_type(), buf).map_err(|err| {
-                if err.kind() == io::ErrorKind::InvalidData {
-                    bulk_error(BulkExecuteError::InvalidRawValue { row, column })
-                } else {
-                    err
-                }
-            })?;
-            Ok(BulkParam::Value(Param::raw(wire_type, raw)))
+            let len = param_value_len(wire_type.column_type(), buf.0)?;
+            buf.checked_eat(len).ok_or_else(unexpected_buf_eof)?
         }
-        MariadbBulkIndicator::BULK_INDICATOR_NULL => {
-            Ok(BulkParam::Value(Param::raw_null(wire_type)))
-        }
-        MariadbBulkIndicator::BULK_INDICATOR_DEFAULT => {
-            Ok(BulkParam::Default(ParamKind::Raw(wire_type)))
-        }
-        MariadbBulkIndicator::BULK_INDICATOR_IGNORE => {
-            Ok(BulkParam::Ignore(ParamKind::Raw(wire_type)))
-        }
-    }
+        _ => &[],
+    };
+
+    Ok(BulkParamView {
+        indicator,
+        wire_type,
+        data,
+        row,
+        column,
+    })
 }
 
 fn bulk_error(error: BulkExecuteError) -> io::Error {

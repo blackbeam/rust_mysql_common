@@ -261,19 +261,51 @@ fn reader_recovers_builder_rows() {
     let mut rows = parsed.rows();
     let mut first_row = rows.next().unwrap().unwrap();
     assert_eq!(
-        first_row.next().unwrap().param().unwrap().value().unwrap(),
+        first_row
+            .next()
+            .unwrap()
+            .validate()
+            .unwrap()
+            .param()
+            .unwrap()
+            .value()
+            .unwrap(),
         Value::Int(1)
     );
-    assert!(first_row.next().unwrap().param().is_some());
+    assert!(
+        first_row
+            .next()
+            .unwrap()
+            .validate()
+            .unwrap()
+            .param()
+            .is_some()
+    );
     assert!(first_row.next().is_none());
 
     let mut second_row = rows.next().unwrap().unwrap();
     assert_eq!(
-        second_row.next().unwrap().param().unwrap().value().unwrap(),
+        second_row
+            .next()
+            .unwrap()
+            .validate()
+            .unwrap()
+            .param()
+            .unwrap()
+            .value()
+            .unwrap(),
         Value::Int(2)
     );
     assert_eq!(
-        second_row.next().unwrap().param().unwrap().value().unwrap(),
+        second_row
+            .next()
+            .unwrap()
+            .validate()
+            .unwrap()
+            .param()
+            .unwrap()
+            .value()
+            .unwrap(),
         Value::NULL
     );
     assert!(second_row.next().is_none());
@@ -453,6 +485,8 @@ fn reader_borrows_context_types_when_the_packet_omits_them() {
             .unwrap()
             .next()
             .unwrap()
+            .validate()
+            .unwrap()
             .param()
             .unwrap()
             .value()
@@ -460,6 +494,59 @@ fn reader_borrows_context_types_when_the_packet_omits_them() {
         Value::Int(5)
     );
     assert!(rows.next().is_none());
+}
+
+#[test]
+fn reader_does_not_validate_values() {
+    let date = WireType::new(ColumnType::MYSQL_TYPE_DATE, StmtExecuteParamFlags::empty());
+    let raw = [0xfc, 0x04, 0x00, 0xe8, 0x07, 0x01, 0x0f];
+
+    let mut builder = bulk_builder(1024, 1);
+    builder.add_row([Param::raw(date, raw.to_vec())]).unwrap();
+    let bytes = builder.build().unwrap().into_body(1);
+
+    let parsed = BulkExecuteRequestReader::new(
+        BulkRequestTypes::Unknown { num_params: 1 },
+        &mut ParseBuf(&bytes),
+    )
+    .unwrap();
+
+    let mut rows = parsed.rows();
+    let mut cells = rows.next().unwrap().unwrap();
+    let cell = cells.next().unwrap();
+    assert_eq!(cell.indicator(), MariadbBulkIndicator::BULK_INDICATOR_NONE);
+    assert_eq!(cell.wire_type(), date);
+    assert_eq!(cell.data(), &raw);
+    assert_eq!((cell.row(), cell.column()), (0, 0));
+
+    // The value itself is not the canonical encoding, so the explicit validation rejects it.
+    let err = cell.validate().unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    assert!(matches!(
+        err.get_ref()
+            .and_then(|err| err.downcast_ref::<BulkExecuteError>()),
+        Some(BulkExecuteError::InvalidRawValue { row: 0, column: 0 })
+    ));
+    assert!(cells.next().is_none());
+
+    // Canonical values are converted into a `BulkParam` by the validation.
+    let canonical = [0x04, 0xe8, 0x07, 0x01, 0x0f];
+    let mut builder = bulk_builder(1024, 1);
+    builder
+        .add_row([Param::raw(date, canonical.to_vec())])
+        .unwrap();
+    let bytes = builder.build().unwrap().into_body(1);
+    let parsed = BulkExecuteRequestReader::new(
+        BulkRequestTypes::Unknown { num_params: 1 },
+        &mut ParseBuf(&bytes),
+    )
+    .unwrap();
+    let mut rows = parsed.rows();
+    let mut cells = rows.next().unwrap().unwrap();
+    assert_eq!(
+        cells.next().unwrap().validate().unwrap(),
+        BulkParam::Value(Param::raw(date, canonical.to_vec()))
+    );
 }
 
 #[test]
@@ -746,18 +833,36 @@ fn reader_recovers_default_and_ignore_cells() {
     let mut rows = parsed.rows();
     let mut cells = rows.next().unwrap().unwrap();
     assert_eq!(
-        cells.next().unwrap().param().unwrap().value().unwrap(),
+        cells
+            .next()
+            .unwrap()
+            .validate()
+            .unwrap()
+            .param()
+            .unwrap()
+            .value()
+            .unwrap(),
         Value::Int(1)
     );
+    let cell = cells.next().unwrap();
     assert_eq!(
-        cells.next().unwrap(),
+        cell.indicator(),
+        MariadbBulkIndicator::BULK_INDICATOR_DEFAULT
+    );
+    assert_eq!(
+        cell.validate().unwrap(),
         BulkParam::Default(ParamKind::Raw(WireType::new(
             ColumnType::MYSQL_TYPE_VAR_STRING,
             StmtExecuteParamFlags::empty()
         )))
     );
+    let cell = cells.next().unwrap();
     assert_eq!(
-        cells.next().unwrap(),
+        cell.indicator(),
+        MariadbBulkIndicator::BULK_INDICATOR_IGNORE
+    );
+    assert_eq!(
+        cell.validate().unwrap(),
         BulkParam::Ignore(ParamKind::Raw(WireType::new(
             ColumnType::MYSQL_TYPE_VAR_STRING,
             StmtExecuteParamFlags::empty()
