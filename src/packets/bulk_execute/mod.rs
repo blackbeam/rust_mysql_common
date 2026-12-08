@@ -17,7 +17,10 @@ use std::{borrow::Cow, io, mem};
 use bytes::BufMut;
 
 use crate::{
-    constants::{ColumnType, Command, MariadbBulkIndicator, StmtBulkExecuteFlags, WireType},
+    constants::{
+        ColumnType, Command, MariadbBulkIndicator, StmtBulkExecuteFlags, StmtExecuteParamFlags,
+        WireType,
+    },
     io::ParseBuf,
     misc::{
         raw::{
@@ -48,6 +51,9 @@ pub enum BulkExecuteError {
 
     #[error("too many parameters per row: {count} > {}", u16::MAX)]
     TooManyParams { count: usize },
+
+    #[error("parameter {column}: wire type {wire_type:?} is not supported by bulk execute")]
+    UnsupportedType { column: usize, wire_type: WireType },
 
     #[error("bulk execute request must contain at least one row")]
     NoRows,
@@ -457,6 +463,66 @@ impl<'data> BulkParamView<'data> {
     }
 }
 
+/// Column types accepted by MariaDB in the type array of `COM_STMT_BULK_EXECUTE`.
+///
+/// Mirrors `parameter_type_sanity_check()` of `sql/sql_prepare.cc`: storage-specific types
+/// (`TIMESTAMP2`, `DATETIME2`, `TIME2`) and any type not listed there are rejected by the
+/// server.
+fn is_bulk_column_type(column_type: ColumnType) -> bool {
+    use ColumnType::*;
+
+    matches!(
+        column_type,
+        MYSQL_TYPE_DECIMAL
+            | MYSQL_TYPE_NEWDECIMAL
+            | MYSQL_TYPE_TINY
+            | MYSQL_TYPE_SHORT
+            | MYSQL_TYPE_LONG
+            | MYSQL_TYPE_LONGLONG
+            | MYSQL_TYPE_INT24
+            | MYSQL_TYPE_YEAR
+            | MYSQL_TYPE_BIT
+            | MYSQL_TYPE_FLOAT
+            | MYSQL_TYPE_DOUBLE
+            | MYSQL_TYPE_NULL
+            | MYSQL_TYPE_VARCHAR
+            | MYSQL_TYPE_TINY_BLOB
+            | MYSQL_TYPE_MEDIUM_BLOB
+            | MYSQL_TYPE_LONG_BLOB
+            | MYSQL_TYPE_BLOB
+            | MYSQL_TYPE_VAR_STRING
+            | MYSQL_TYPE_STRING
+            | MYSQL_TYPE_ENUM
+            | MYSQL_TYPE_SET
+            | MYSQL_TYPE_GEOMETRY
+            | MYSQL_TYPE_TIMESTAMP
+            | MYSQL_TYPE_DATE
+            | MYSQL_TYPE_TIME
+            | MYSQL_TYPE_DATETIME
+            | MYSQL_TYPE_NEWDATE
+    )
+}
+
+/// Checks the type array the same way MariaDB does before reading the rows.
+///
+/// The server validates the whole type array once per command, independently of the value
+/// indicators: only the types accepted by [`is_bulk_column_type`] and the `UNSIGNED` flag are
+/// allowed.
+fn validate_bulk_types(types: &[WireType]) -> io::Result<()> {
+    for (column, &wire_type) in types.iter().enumerate() {
+        if !is_bulk_column_type(wire_type.column_type())
+            || wire_type.flags().bits() & !StmtExecuteParamFlags::UNSIGNED.bits() != 0
+        {
+            return Err(bulk_error(BulkExecuteError::UnsupportedType {
+                column,
+                wire_type,
+            }));
+        }
+    }
+
+    Ok(())
+}
+
 fn read_bulk_execute_request<'de>(
     type_info: BulkRequestTypes<'de>,
     buf: &mut ParseBuf<'de>,
@@ -506,6 +572,8 @@ fn read_bulk_execute_request<'de>(
             }
         }
     };
+
+    validate_bulk_types(&types)?;
 
     if buf.is_empty() {
         return Err(bulk_error(BulkExecuteError::NoRows));

@@ -497,6 +497,62 @@ fn reader_borrows_context_types_when_the_packet_omits_them() {
 }
 
 #[test]
+fn reader_rejects_unsupported_type_array() {
+    // TIMESTAMP2 with a NULL cell: the server rejects the type array itself and the reader must
+    // not wait for a value to notice it.
+    let bytes = vec![0xfa, 1, 0, 0, 0, 0x80, 0x00, 0x11, 0x00, 0x01];
+    let err = BulkExecuteRequestReader::new(
+        BulkRequestTypes::Unknown { num_params: 1 },
+        &mut ParseBuf(&bytes),
+    )
+    .unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    assert!(matches!(
+        err.get_ref()
+            .and_then(|err| err.downcast_ref::<BulkExecuteError>()),
+        Some(BulkExecuteError::UnsupportedType { column: 0, .. })
+    ));
+
+    // Flag bits other than UNSIGNED are rejected too.
+    let bytes = vec![0xfa, 1, 0, 0, 0, 0x80, 0x00, 0x08, 0x01, 0x01];
+    assert!(matches!(
+        BulkExecuteRequestReader::new(
+            BulkRequestTypes::Unknown { num_params: 1 },
+            &mut ParseBuf(&bytes),
+        )
+        .unwrap_err()
+        .get_ref()
+        .and_then(|err| err.downcast_ref::<BulkExecuteError>()),
+        Some(BulkExecuteError::UnsupportedType { column: 0, .. })
+    ));
+
+    // Types supplied by the caller are checked as well.
+    let bytes = vec![0xfa, 1, 0, 0, 0, 0x00, 0x00, 0x01];
+    let timestamps = [WireType::new(
+        ColumnType::MYSQL_TYPE_TIMESTAMP2,
+        StmtExecuteParamFlags::empty(),
+    )];
+    assert!(matches!(
+        BulkExecuteRequestReader::new(BulkRequestTypes::Known(&timestamps), &mut ParseBuf(&bytes),)
+            .unwrap_err()
+            .get_ref()
+            .and_then(|err| err.downcast_ref::<BulkExecuteError>()),
+        Some(BulkExecuteError::UnsupportedType { column: 0, .. })
+    ));
+
+    // The UNSIGNED flag is accepted.
+    let bytes = vec![
+        0xfa, 1, 0, 0, 0, 0x80, 0x00, 0x08, 0x80, 0x00, 1, 2, 3, 4, 5, 6, 7, 8,
+    ];
+    let parsed = BulkExecuteRequestReader::new(
+        BulkRequestTypes::Unknown { num_params: 1 },
+        &mut ParseBuf(&bytes),
+    )
+    .unwrap();
+    assert_eq!(parsed.types()[0].flags(), StmtExecuteParamFlags::UNSIGNED);
+}
+
+#[test]
 fn reader_does_not_validate_values() {
     let date = WireType::new(ColumnType::MYSQL_TYPE_DATE, StmtExecuteParamFlags::empty());
     let raw = [0xfc, 0x04, 0x00, 0xe8, 0x07, 0x01, 0x0f];
