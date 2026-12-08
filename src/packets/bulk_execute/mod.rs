@@ -388,7 +388,14 @@ impl<'data> Iterator for BulkExecuteRow<'data, '_> {
                 .expect("BulkExecuteRows validated the row boundaries before yielding it"),
         )
     }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let remaining = self.types.len() - self.column;
+        (remaining, Some(remaining))
+    }
 }
+
+impl std::iter::ExactSizeIterator for BulkExecuteRow<'_, '_> {}
 
 impl std::iter::FusedIterator for BulkExecuteRow<'_, '_> {}
 

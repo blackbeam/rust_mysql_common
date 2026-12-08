@@ -314,6 +314,28 @@ fn reader_recovers_builder_rows() {
 }
 
 #[test]
+fn row_reports_known_size() {
+    let bytes = two_rows().into_body(7);
+    let parsed = BulkExecuteRequestReader::new(
+        BulkRequestTypes::Unknown { num_params: 2 },
+        &mut ParseBuf(&bytes),
+    )
+    .unwrap();
+
+    let mut rows = parsed.rows();
+    let mut row = rows.next().unwrap().unwrap();
+    assert_eq!(row.size_hint(), (2, Some(2)));
+    assert_eq!(row.len(), 2);
+
+    row.next().unwrap();
+    assert_eq!(row.size_hint(), (1, Some(1)));
+    assert_eq!(row.len(), 1);
+
+    let cells: Vec<_> = row.collect();
+    assert_eq!(cells.len(), 1);
+}
+
+#[test]
 fn deserializes_batch_without_types() {
     let mut builder = bulk_builder(1024, 1);
     builder.add_row([Param::int(1)]).unwrap();
