@@ -133,6 +133,21 @@ fn empty_long_data_yields_one_empty_chunk() {
 }
 
 #[test]
+fn chunks_clamp_zero_chunk_size() {
+    let bytes = [0u8; 4];
+    let mut builder = builder(1, 1024);
+    let long = builder
+        .add_param(StmtParam::bytes(&bytes[..]).long_data(LongDataMode::Always))
+        .unwrap()
+        .expect("long data parameter");
+
+    assert_eq!(
+        long.chunks(0).map(|chunk| chunk.len()).collect::<Vec<_>>(),
+        vec![1, 1, 1, 1]
+    );
+}
+
+#[test]
 fn auto_demotes_large_value_to_long_data() {
     let value = [0xab; 16];
     let mut builder = builder(1, 24);

@@ -951,20 +951,10 @@ impl<'a> LongDataParam<'a> {
             _ => &[],
         };
 
-        let mut chunks = Vec::new();
-        if data.is_empty() {
-            chunks.push(&[][..]);
-        } else {
-            let chunk_size = chunk_size.max(1);
-            let mut offset = 0;
-            while offset < data.len() {
-                let end = (offset + chunk_size).min(data.len());
-                chunks.push(&data[offset..end]);
-                offset = end;
-            }
-        }
-
-        chunks.into_iter()
+        let empty_chunk: Option<&[u8]> = data.is_empty().then_some(&[]);
+        empty_chunk
+            .into_iter()
+            .chain(data.chunks(chunk_size.max(1)))
     }
 }
 
