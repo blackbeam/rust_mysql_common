@@ -409,6 +409,11 @@ my_bitflags! {
         const CURSOR_TYPE_READ_ONLY  = 1_u8;
         const CURSOR_TYPE_FOR_UPDATE = 2_u8;
         const CURSOR_TYPE_SCROLLABLE = 4_u8;
+        /// On when the client will send the parameter count even for 0 parameters.
+        ///
+        /// It is not a cursor flag: it tells the server that the packet contains the length-encoded
+        /// parameter count (`CLIENT_QUERY_ATTRIBUTES` layout).
+        const PARAMETER_COUNT_AVAILABLE = 8_u8;
     }
 }
 

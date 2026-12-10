@@ -110,8 +110,7 @@ pub use self::bulk_execute::{
 
 pub use self::stmt_execute::{
     ComStmtExecute, ComStmtExecuteCtx, ComStmtReset, LongDataMode, LongDataParam, ParamsMetadata,
-    StmtExecuteError, StmtExecuteMetadataError, StmtExecuteParams, StmtExecuteRequest,
-    StmtExecuteRequestBuilder, StmtParam,
+    StmtExecuteError, StmtExecuteParams, StmtExecuteRequest, StmtExecuteRequestBuilder, StmtParam,
 };
 
 define_const_bytes!(
