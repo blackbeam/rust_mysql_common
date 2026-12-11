@@ -61,10 +61,15 @@ fn builds_empty_request() {
 #[test]
 fn builds_inline_params() {
     let mut builder = builder(2, 1024);
-    assert!(builder.add_param(StmtParam::int(1)).unwrap().is_none());
     assert!(
         builder
-            .add_param(StmtParam::bytes(text("abc")))
+            .add_param(StmtParam::new(Param::int(1)))
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        builder
+            .add_param(StmtParam::new(Param::bytes(text("abc"))))
             .unwrap()
             .is_none()
     );
@@ -86,7 +91,7 @@ fn builds_inline_params() {
 fn null_sets_bitmap() {
     let mut builder = builder(1, 1024);
     builder
-        .add_param(StmtParam::null_as(ParamType::VarString))
+        .add_param(StmtParam::new(Param::null_as(ParamType::VarString)))
         .unwrap();
 
     let body = builder.build(1).unwrap().into_body();
@@ -98,7 +103,7 @@ fn null_sets_bitmap() {
 fn long_data_is_returned_and_omitted_from_body() {
     let mut builder = builder(1, 1024);
     let long = builder
-        .add_param(StmtParam::bytes(text("abcdef")).long_data(LongDataMode::Always))
+        .add_param(StmtParam::new(Param::bytes(text("abcdef"))).long_data(LongDataMode::Always))
         .unwrap()
         .expect("long data parameter");
 
@@ -120,7 +125,7 @@ fn long_data_is_returned_and_omitted_from_body() {
 fn empty_long_data_yields_one_empty_chunk() {
     let mut builder = builder(1, 1024);
     let long = builder
-        .add_param(StmtParam::bytes(&[][..]).long_data(LongDataMode::Always))
+        .add_param(StmtParam::new(Param::bytes(&[][..])).long_data(LongDataMode::Always))
         .unwrap()
         .expect("long data parameter");
 
@@ -137,7 +142,7 @@ fn chunks_clamp_zero_chunk_size() {
     let bytes = [0u8; 4];
     let mut builder = builder(1, 1024);
     let long = builder
-        .add_param(StmtParam::bytes(&bytes[..]).long_data(LongDataMode::Always))
+        .add_param(StmtParam::new(Param::bytes(&bytes[..])).long_data(LongDataMode::Always))
         .unwrap()
         .expect("long data parameter");
 
@@ -152,7 +157,7 @@ fn auto_demotes_large_value_to_long_data() {
     let value = [0xab; 16];
     let mut builder = builder(1, 24);
     let long = builder
-        .add_param(StmtParam::bytes(&value[..]))
+        .add_param(StmtParam::new(Param::bytes(&value[..])))
         .unwrap()
         .expect("long data parameter");
 
@@ -167,7 +172,7 @@ fn never_rejects_large_value() {
     let mut builder = builder(1, 24);
 
     assert_eq!(
-        builder.add_param(StmtParam::bytes(&value[..]).long_data(LongDataMode::Never)),
+        builder.add_param(StmtParam::new(Param::bytes(&value[..])).long_data(LongDataMode::Never)),
         Err(StmtExecuteError::PayloadTooLarge {
             needed: 31,
             limit: 24
@@ -179,7 +184,9 @@ fn never_rejects_large_value() {
 fn assume_types_omits_type_array() {
     let mut builder = builder(1, 1024);
     builder.assume_types(&metadata(&[varstring()])).unwrap();
-    builder.add_param(StmtParam::bytes(text("abc"))).unwrap();
+    builder
+        .add_param(StmtParam::new(Param::bytes(text("abc"))))
+        .unwrap();
 
     let request = builder.build(3).unwrap();
     assert_eq!(request.body().len(), 16);
@@ -190,7 +197,7 @@ fn assume_types_omits_type_array() {
 #[test]
 fn second_build_reuses_types() {
     let mut builder = builder(1, 1024);
-    builder.add_param(StmtParam::int(1)).unwrap();
+    builder.add_param(StmtParam::new(Param::int(1))).unwrap();
     let first = builder.build(3).unwrap().into_body();
     assert_eq!(
         first,
@@ -204,7 +211,7 @@ fn second_build_reuses_types() {
     );
     assert_eq!(first.len(), 22);
 
-    builder.add_param(StmtParam::int(1)).unwrap();
+    builder.add_param(StmtParam::new(Param::int(1))).unwrap();
     let second = builder.build(3).unwrap().into_body();
     assert_eq!(
         second,
@@ -221,7 +228,7 @@ fn second_build_reuses_types() {
 fn assume_types_with_other_types_sends_types() {
     let mut builder = builder(1, 1024);
     builder.assume_types(&metadata(&[varstring()])).unwrap();
-    builder.add_param(StmtParam::int(1)).unwrap();
+    builder.add_param(StmtParam::new(Param::int(1))).unwrap();
 
     let body = builder.build(3).unwrap().into_body();
     assert_eq!(body[11], 1); // NEW_PARAMS_BOUND
@@ -231,16 +238,16 @@ fn assume_types_with_other_types_sends_types() {
 #[test]
 fn reset_sends_types_again() {
     let mut builder = builder(1, 1024);
-    builder.add_param(StmtParam::int(1)).unwrap();
+    builder.add_param(StmtParam::new(Param::int(1))).unwrap();
     let first = builder.build(3).unwrap().into_body();
     assert_eq!(first[11], 1);
 
-    builder.add_param(StmtParam::int(1)).unwrap();
+    builder.add_param(StmtParam::new(Param::int(1))).unwrap();
     let second = builder.build(3).unwrap().into_body();
     assert_eq!(second[11], 0);
 
     builder.reset();
-    builder.add_param(StmtParam::int(1)).unwrap();
+    builder.add_param(StmtParam::new(Param::int(1))).unwrap();
     let third = builder.build(3).unwrap().into_body();
     assert_eq!(third[11], 1);
 }
@@ -248,10 +255,10 @@ fn reset_sends_types_again() {
 #[test]
 fn build_rejects_other_stmt_id() {
     let mut builder = builder(1, 1024);
-    builder.add_param(StmtParam::int(1)).unwrap();
+    builder.add_param(StmtParam::new(Param::int(1))).unwrap();
     builder.build(3).unwrap();
 
-    builder.add_param(StmtParam::int(1)).unwrap();
+    builder.add_param(StmtParam::new(Param::int(1))).unwrap();
     assert_eq!(
         builder.build(4),
         Err(StmtExecuteError::StatementMismatch {
@@ -264,7 +271,7 @@ fn build_rejects_other_stmt_id() {
 #[test]
 fn build_rejects_wrong_param_count() {
     let mut builder = builder(2, 1024);
-    builder.add_param(StmtParam::int(1)).unwrap();
+    builder.add_param(StmtParam::new(Param::int(1))).unwrap();
 
     assert_eq!(
         builder.build(1),
@@ -278,10 +285,10 @@ fn build_rejects_wrong_param_count() {
 #[test]
 fn add_param_rejects_extra_param() {
     let mut builder = builder(1, 1024);
-    builder.add_param(StmtParam::int(1)).unwrap();
+    builder.add_param(StmtParam::new(Param::int(1))).unwrap();
 
     assert_eq!(
-        builder.add_param(StmtParam::int(2)),
+        builder.add_param(StmtParam::new(Param::int(2))),
         Err(StmtExecuteError::ParamCountMismatch {
             expected: 1,
             actual: 2
@@ -309,7 +316,7 @@ fn rejects_packet_of_exact_max_allowed_packet() {
     // Header (14) and one int parameter (8) make a 22-byte command.
     let mut exact = builder(1, 22);
     assert_eq!(
-        exact.add_param(StmtParam::int(1)),
+        exact.add_param(StmtParam::new(Param::int(1))),
         Err(StmtExecuteError::PayloadTooLarge {
             needed: 22,
             limit: 22
@@ -317,7 +324,7 @@ fn rejects_packet_of_exact_max_allowed_packet() {
     );
 
     let mut larger = builder(1, 23);
-    larger.add_param(StmtParam::int(1)).unwrap();
+    larger.add_param(StmtParam::new(Param::int(1))).unwrap();
     assert_eq!(larger.build(1).unwrap().body().len(), 22);
 }
 
@@ -414,15 +421,19 @@ fn datetime_tz_cannot_be_converted_into_value() {
         io::ErrorKind::InvalidInput
     );
 
-    // A parsed command keeps parameters in their raw form, so `values()` hits the same error
-    // coming from the raw decoder.
+    // A parsed command keeps parameters in their raw form, so `Param::value()` hits the same
+    // error coming from the raw decoder.
     let mut builder = builder(1, 1024);
     builder.add_param(StmtParam::new(param)).unwrap();
     let body = builder.build(1).unwrap().into_body();
     let command =
         ComStmtExecute::deserialize(ComStmtExecuteCtx::new(1), &mut ParseBuf(&body)).unwrap();
     assert_eq!(
-        command.params().values().unwrap_err().kind(),
+        command.params().as_slice()[0]
+            .as_ref()
+            .value()
+            .unwrap_err()
+            .kind(),
         io::ErrorKind::InvalidInput
     );
 }
@@ -430,25 +441,32 @@ fn datetime_tz_cannot_be_converted_into_value() {
 #[test]
 fn structural_command_roundtrip() {
     let mut builder = builder(2, 1024);
-    builder.add_param(StmtParam::int(1)).unwrap();
-    builder.add_param(StmtParam::bytes(text("abc"))).unwrap();
+    builder.add_param(StmtParam::new(Param::int(1))).unwrap();
+    builder
+        .add_param(StmtParam::new(Param::bytes(text("abc"))))
+        .unwrap();
     let body = builder.build(7).unwrap().into_body();
 
     let command =
         ComStmtExecute::deserialize(ComStmtExecuteCtx::new(2), &mut ParseBuf(&body)).unwrap();
 
     assert_eq!(command.stmt_id(), 7);
-    assert_eq!(
-        command.params().values().unwrap(),
-        vec![Value::Int(1), Value::Bytes(b"abc".to_vec())]
-    );
+    let values = command
+        .params()
+        .as_slice()
+        .iter()
+        .map(|param| param.as_ref().value().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(values, vec![Value::Int(1), Value::Bytes(b"abc".to_vec())]);
     assert_eq!(serialize(&command), body);
 }
 
 #[test]
 fn query_attributes_layout() {
     let mut builder = StmtExecuteRequestBuilder::new(1024, 1, true).unwrap();
-    builder.add_param(StmtParam::bytes(text("abc"))).unwrap();
+    builder
+        .add_param(StmtParam::new(Param::bytes(text("abc"))))
+        .unwrap();
     let body = builder.build(7).unwrap().into_body();
 
     assert_eq!(
@@ -476,8 +494,8 @@ fn query_attributes_layout() {
 
     assert!(parsed.query_attributes());
     assert_eq!(
-        parsed.params().values().unwrap(),
-        vec![Value::Bytes(b"abc".to_vec())]
+        parsed.params().as_slice()[0].as_ref().value().unwrap(),
+        Value::Bytes(b"abc".to_vec())
     );
     assert_eq!(serialize(&parsed), body);
 }
@@ -486,7 +504,7 @@ fn query_attributes_layout() {
 fn query_attributes_layout_reuses_types() {
     let mut builder = StmtExecuteRequestBuilder::new(1024, 1, true).unwrap();
 
-    builder.add_param(StmtParam::int(1)).unwrap();
+    builder.add_param(StmtParam::new(Param::int(1))).unwrap();
     let first = builder.build(1).unwrap().into_body();
     // Count, null bitmap, NEW_PARAMS_BOUND, LONGLONG type and the empty name.
     assert_eq!(&first[10..16], &[0x01, 0x00, 0x01, 0x08, 0x00, 0x00]);
@@ -494,7 +512,7 @@ fn query_attributes_layout_reuses_types() {
     assert_eq!(first[5] & 0x08, 0x08);
 
     // The types are remembered: the second packet carries the count and the value only.
-    builder.add_param(StmtParam::int(1)).unwrap();
+    builder.add_param(StmtParam::new(Param::int(1))).unwrap();
     let second = builder.build(1).unwrap().into_body();
     assert_eq!(
         second,
@@ -533,7 +551,7 @@ fn named_param_requires_query_attributes() {
     let mut builder = builder(1, 1024);
 
     assert_eq!(
-        builder.add_named_param("a", StmtParam::int(1)),
+        builder.add_named_param("a", StmtParam::new(Param::int(1))),
         Err(StmtExecuteError::QueryAttributesNotEnabled)
     );
 }
@@ -541,8 +559,10 @@ fn named_param_requires_query_attributes() {
 #[test]
 fn attributes_in_packet() {
     let mut builder = StmtExecuteRequestBuilder::new(1024, 1, true).unwrap();
-    builder.add_param(StmtParam::int(1)).unwrap();
-    builder.add_named_param("a", StmtParam::int(2)).unwrap();
+    builder.add_param(StmtParam::new(Param::int(1))).unwrap();
+    builder
+        .add_named_param("a", StmtParam::new(Param::int(2)))
+        .unwrap();
 
     let body = builder.build(1).unwrap().into_body();
 
@@ -575,9 +595,9 @@ fn attributes_in_packet() {
 #[test]
 fn null_attribute() {
     let mut builder = StmtExecuteRequestBuilder::new(1024, 1, true).unwrap();
-    builder.add_param(StmtParam::int(1)).unwrap();
+    builder.add_param(StmtParam::new(Param::int(1))).unwrap();
     builder
-        .add_named_param("a", StmtParam::null_as(ParamType::LongLong))
+        .add_named_param("a", StmtParam::new(Param::null_as(ParamType::LongLong)))
         .unwrap();
 
     let body = builder.build(1).unwrap().into_body();
@@ -590,12 +610,12 @@ fn null_attribute() {
 #[test]
 fn attribute_with_long_data_is_rejected() {
     let mut builder = StmtExecuteRequestBuilder::new(1024, 1, true).unwrap();
-    builder.add_param(StmtParam::int(1)).unwrap();
+    builder.add_param(StmtParam::new(Param::int(1))).unwrap();
 
     assert_eq!(
         builder.add_named_param(
             "a",
-            StmtParam::bytes(text("abc")).long_data(LongDataMode::Always)
+            StmtParam::new(Param::bytes(text("abc"))).long_data(LongDataMode::Always)
         ),
         Err(StmtExecuteError::AttributeWithLongData { index: 1 })
     );
@@ -604,11 +624,11 @@ fn attribute_with_long_data_is_rejected() {
 #[test]
 fn attribute_that_does_not_fit_is_rejected() {
     let mut builder = StmtExecuteRequestBuilder::new(30, 1, true).unwrap();
-    builder.add_param(StmtParam::int(1)).unwrap();
+    builder.add_param(StmtParam::new(Param::int(1))).unwrap();
 
     let value = [0xab; 16];
     assert_eq!(
-        builder.add_named_param("a", StmtParam::bytes(&value[..])),
+        builder.add_named_param("a", StmtParam::new(Param::bytes(&value[..]))),
         Err(StmtExecuteError::AttributeWithLongData { index: 1 })
     );
 }
@@ -617,7 +637,7 @@ fn attribute_that_does_not_fit_is_rejected() {
 fn attribute_type_is_validated() {
     let bit = WireType::new(ColumnType::MYSQL_TYPE_BIT, StmtExecuteParamFlags::empty());
     let mut builder = StmtExecuteRequestBuilder::new(1024, 1, true).unwrap();
-    builder.add_param(StmtParam::int(1)).unwrap();
+    builder.add_param(StmtParam::new(Param::int(1))).unwrap();
 
     assert_eq!(
         builder.add_named_param("a", StmtParam::new(Param::raw(bit, vec![0x01]))),
@@ -631,7 +651,9 @@ fn attribute_type_is_validated() {
 #[test]
 fn named_param_before_arity_is_allowed() {
     let mut builder = StmtExecuteRequestBuilder::new(1024, 1, true).unwrap();
-    builder.add_named_param("p", StmtParam::int(1)).unwrap();
+    builder
+        .add_named_param("p", StmtParam::new(Param::int(1)))
+        .unwrap();
 
     let body = builder.build(1).unwrap().into_body();
     // The statement parameter is named too, but it is still a positional parameter.
@@ -741,4 +763,37 @@ fn rejects_non_canonical_temporal_parameter_lengths() {
             .kind(),
         io::ErrorKind::UnexpectedEof
     );
+}
+
+#[test]
+fn reused_types_are_borrowed() {
+    let types = [longlong()];
+    let body = vec![
+        0x17, 1, 0, 0, 0, 0x00, 1, 0, 0, 0,    // header
+        0x00, // null bitmap
+        0x00, // NEW_PARAMS_BOUND
+        1, 0, 0, 0, 0, 0, 0, 0, // value
+    ];
+
+    let command = ComStmtExecute::deserialize(
+        ComStmtExecuteCtx {
+            types: Some(&types),
+            ..ComStmtExecuteCtx::new(1)
+        },
+        &mut ParseBuf(&body),
+    )
+    .unwrap();
+
+    assert!(std::ptr::eq(
+        command.params().types().as_ptr(),
+        types.as_ptr()
+    ));
+    assert_eq!(serialize(&command), body);
+}
+
+#[test]
+fn params_structure_holds_one_heap_buffer() {
+    // `bitmap` and `types` are borrowed from the packet (or from the caller's types), so the
+    // only heap buffer left is the parameter list.
+    assert!(std::mem::size_of::<StmtExecuteParams<'_>>() <= 80);
 }

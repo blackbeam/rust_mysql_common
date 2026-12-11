@@ -12,14 +12,13 @@ use bytes::BufMut;
 
 use crate::{
     constants::{ColumnType, Command, CursorType, MAX_PAYLOAD_LEN, WireType},
-    io::ParseBuf,
+    io::{BufMutExt, ParseBuf},
     misc::{
         lenenc_int_len, lenenc_str_len,
         raw::{Const, RawInt, int::LeU32},
         unexpected_buf_eof,
     },
-    packets::ComStmtSendLongData,
-    param::{Param, ParamData, ParamError, ParamType, ServerFlavor},
+    param::{Param, ParamData, ParamType, ServerFlavor},
     proto::{MyDeserialize, MySerialize},
     value::Value,
 };
@@ -95,100 +94,12 @@ pub enum StmtExecuteError {
 }
 
 impl<'a> StmtParam<'a> {
-    /// SQL `NULL`; the wire type is `MYSQL_TYPE_NULL`.
-    pub fn null() -> Self {
-        Self::new(Param::null())
-    }
-
-    /// SQL `NULL` with an explicit wire type.
-    ///
-    /// The server ignores the type of a `NULL` parameter, but `NEW_PARAMS_BOUND = 0` reuses the
-    /// type from the previous execute. Use this method when a nullable column must keep stable
-    /// metadata across a stream (for example, `null_as(ParamType::VarString)`).
-    pub fn null_as(ty: ParamType) -> Self {
-        Self::new(Param::null_as(ty))
-    }
-
-    /// String in the connection encoding (`MYSQL_TYPE_VAR_STRING`).
-    pub fn bytes(value: impl Into<Cow<'a, [u8]>>) -> Self {
-        Self::new(Param::bytes(value))
-    }
-
-    /// Binary data (`MYSQL_TYPE_BLOB`, binary collation).
-    pub fn blob(value: impl Into<Cow<'a, [u8]>>) -> Self {
-        Self::new(Param::blob(value))
-    }
-
-    /// JSON value; `MYSQL_TYPE_JSON` on MySQL, `MYSQL_TYPE_VAR_STRING` on MariaDB.
-    pub fn json(value: impl Into<Cow<'a, [u8]>>) -> Self {
-        Self::new(Param::json(value))
-    }
-
-    /// Signed integer; `LONGLONG` by default.
-    pub fn int(value: i64) -> Self {
-        Self::new(Param::int(value))
-    }
-
-    /// Unsigned integer; `LONGLONG` with the `UNSIGNED` flag by default.
-    pub fn uint(value: u64) -> Self {
-        Self::new(Param::uint(value))
-    }
-
-    pub fn float(value: f32) -> Self {
-        Self::new(Param::float(value))
-    }
-
-    pub fn double(value: f64) -> Self {
-        Self::new(Param::double(value))
-    }
-
-    /// Decimal value as a string (`MYSQL_TYPE_NEWDECIMAL`).
-    pub fn decimal(value: impl Into<Cow<'a, [u8]>>) -> Self {
-        Self::new(Param::decimal(value))
-    }
-
-    pub fn date(year: u16, month: u8, day: u8) -> Self {
-        Self::new(Param::date(year, month, day))
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn datetime(
-        year: u16,
-        month: u8,
-        day: u8,
-        hour: u8,
-        minute: u8,
-        second: u8,
-        micros: u32,
-    ) -> Self {
-        Self::new(Param::datetime(
-            year, month, day, hour, minute, second, micros,
-        ))
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn time(
-        negative: bool,
-        days: u32,
-        hours: u8,
-        minutes: u8,
-        seconds: u8,
-        micros: u32,
-    ) -> Self {
-        Self::new(Param::time(negative, days, hours, minutes, seconds, micros))
-    }
-
     /// Wraps a parameter with the default long data policy ([`LongDataMode::Auto`]).
     pub fn new(param: Param<'a>) -> Self {
         Self {
             param,
             long_data: LongDataMode::Auto,
         }
-    }
-
-    /// Returns the underlying [`Param`].
-    pub fn param(&self) -> &Param<'a> {
-        &self.param
     }
 
     /// Consumes the parameter and returns its [`Param`].
@@ -210,33 +121,13 @@ impl<'a> StmtParam<'a> {
 
     /// Marks the parameter as already sent via `COM_STMT_SEND_LONG_DATA`.
     ///
-    /// The parameter carries no value; [`StmtExecuteParams::long_data`] emits no chunks for it,
-    /// and [`StmtExecuteParams`] excludes it from the inline section. The user must send the data
-    /// before execute.
+    /// The parameter carries no value: [`StmtExecuteParams`] excludes it from the inline
+    /// section. The user must send the data with `COM_STMT_SEND_LONG_DATA` before execute.
     pub fn external_long_data(ty: ParamType) -> Self {
         Self {
             param: Param::empty(ty),
             long_data: LongDataMode::External,
         }
-    }
-
-    /// Escape hatch: the bytes are written to the values section as is.
-    ///
-    /// `value` must already be encoded exactly as the server expects for `wire_type`,
-    /// including the length prefix for strings and temporal types. Long data is not supported
-    /// for raw parameters: a chunk boundary would be ambiguous.
-    pub fn raw(wire_type: WireType, value: impl Into<Cow<'a, [u8]>>) -> Self {
-        Self::new(Param::raw(wire_type, value))
-    }
-
-    /// Changes the logical type, checking compatibility and the value range.
-    ///
-    /// The long data policy is preserved.
-    pub fn as_type(self, ty: ParamType) -> Result<Self, ParamError> {
-        Ok(Self {
-            param: self.param.as_type(ty)?,
-            long_data: self.long_data,
-        })
     }
 
     pub fn long_data_policy(&self) -> LongDataMode {
@@ -266,6 +157,19 @@ impl<'a> StmtParam<'a> {
     }
 }
 
+/// Returns the underlying [`Param`].
+impl<'a> AsRef<Param<'a>> for StmtParam<'a> {
+    fn as_ref(&self) -> &Param<'a> {
+        &self.param
+    }
+}
+
+impl<'a> From<Param<'a>> for StmtParam<'a> {
+    fn from(param: Param<'a>) -> Self {
+        Self::new(param)
+    }
+}
+
 impl<'a> From<&'a Value> for StmtParam<'a> {
     fn from(value: &'a Value) -> Self {
         Self::new(Param::from(value))
@@ -284,12 +188,13 @@ impl From<Value> for StmtParam<'static> {
 /// constructed by [`StmtExecuteRequestBuilder`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct StmtExecuteParams<'a> {
-    bitmap: Vec<u8>,
-    types: Vec<WireType>,
+    /// Borrowed from the packet body.
+    bitmap: &'a [u8],
+    /// Borrowed from the packet body, or from [`ComStmtExecuteCtx::types`] when
+    /// `NEW_PARAMS_BOUND` is not set.
+    types: Cow<'a, [WireType]>,
     params: Vec<StmtParam<'a>>,
-    long_data: Vec<bool>,
     new_params_bound: bool,
-    chunk_size: usize,
     /// Total length of the inline values.
     inline_len: usize,
 }
@@ -335,11 +240,11 @@ impl<'a> StmtExecuteParams<'a> {
 
         buf.reserve(self.serialized_len_with(query_attributes));
 
-        buf.put_slice(&self.bitmap);
+        buf.put_slice(self.bitmap);
         buf.put_u8(u8::from(self.new_params_bound));
 
         if self.new_params_bound {
-            for wire_type in &self.types {
+            for wire_type in self.types.iter() {
                 wire_type.serialize(buf);
                 if query_attributes {
                     // Empty parameter name.
@@ -349,7 +254,7 @@ impl<'a> StmtExecuteParams<'a> {
         }
 
         for (index, param) in self.params.iter().enumerate() {
-            if self.is_null(index) || self.long_data[index] {
+            if self.is_null(index) || param.long_data_policy() == LongDataMode::External {
                 continue;
             }
             param.serialize_value(self.types[index].column_type(), buf);
@@ -358,115 +263,12 @@ impl<'a> StmtExecuteParams<'a> {
 
     /// Wire types of the parameters.
     pub fn types(&self) -> &[WireType] {
-        &self.types
+        self.types.as_ref()
     }
 
-    /// Returns the parameter at `index`, or `None` if it is out of bounds.
-    pub fn param(&self, index: usize) -> Option<&StmtParam<'a>> {
-        self.params.get(index)
-    }
-
-    /// Converts all parameters into [`Value`]s.
-    ///
-    /// Parameters whose values were sent with `COM_STMT_SEND_LONG_DATA`
-    /// ([`LongDataMode::External`]) carry no value and yield an error; use
-    /// [`StmtExecuteParams::param`] to inspect them.
-    pub fn values(&self) -> io::Result<Vec<Value>> {
-        self.params
-            .iter()
-            .map(|param| {
-                if param.long_data_policy() == LongDataMode::External {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "parameter value was sent as long data",
-                    ));
-                }
-
-                param.param().value()
-            })
-            .collect()
-    }
-
-    /// Iterator over `COM_STMT_SEND_LONG_DATA` packets.
-    ///
-    /// The iterator is lazy and allocates nothing: it scans parameters on demand and borrows
-    /// chunk bytes from the request. Packets are yielded in parameter order, chunks in payload
-    /// order.
-    ///
-    /// An empty value yields one empty chunk: the server has to enter the `LONG_DATA_VALUE` state
-    /// even for an empty value. [`LongDataMode::External`] parameters produce no chunks.
-    ///
-    /// This is the low-level primitive: `stmt_id` is supplied by the caller. Normal use goes
-    /// through [`ComStmtExecute::long_data`], which takes the id from the command.
-    pub fn long_data(&self, stmt_id: u32) -> impl Iterator<Item = ComStmtSendLongData<'_>> + '_ {
-        LongDataIter {
-            params: self,
-            stmt_id,
-            index: 0,
-            offset: 0,
-        }
-    }
-}
-
-/// Lazy [`StmtExecuteParams::long_data`] iterator.
-struct LongDataIter<'p, 'a> {
-    params: &'p StmtExecuteParams<'a>,
-    stmt_id: u32,
-    /// Parameter being emitted.
-    index: usize,
-    /// Offset of the next chunk inside the current parameter; `1` marks the empty chunk as sent.
-    offset: usize,
-}
-
-impl<'p, 'a> Iterator for LongDataIter<'p, 'a> {
-    type Item = ComStmtSendLongData<'p>;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        while self.index < self.params.params.len() {
-            let param = &self.params.params[self.index];
-            let index = self.index;
-
-            if !self.params.long_data[index] || param.long_data_policy() == LongDataMode::External {
-                self.index += 1;
-                self.offset = 0;
-                continue;
-            }
-
-            let data = match param.param().data() {
-                ParamData::Bytes(data) => data.as_ref(),
-                _ => {
-                    self.index += 1;
-                    self.offset = 0;
-                    continue;
-                }
-            };
-
-            if data.is_empty() {
-                if self.offset == 0 {
-                    self.offset = 1;
-                    return Some(ComStmtSendLongData::new(
-                        self.stmt_id,
-                        index as u16,
-                        &[][..],
-                    ));
-                }
-                self.index += 1;
-                self.offset = 0;
-                continue;
-            }
-
-            if self.offset < data.len() {
-                let end = (self.offset + self.params.chunk_size).min(data.len());
-                let chunk = &data[self.offset..end];
-                self.offset = end;
-                return Some(ComStmtSendLongData::new(self.stmt_id, index as u16, chunk));
-            }
-
-            self.index += 1;
-            self.offset = 0;
-        }
-
-        None
+    /// Parameters of the command, in protocol order.
+    pub fn as_slice(&self) -> &[StmtParam<'a>] {
+        &self.params
     }
 }
 
@@ -605,7 +407,7 @@ impl MySerialize for ComStmtExecute<'_> {
         buf.put_u8(self.flags.bits());
         buf.put_u32_le(self.iteration_count);
         if self.query_attributes {
-            put_lenenc_int(self.params.types().len() as u64, buf);
+            buf.put_lenenc_int(self.params.types().len() as u64);
         }
         self.params.serialize_with(buf, self.query_attributes);
     }
@@ -667,7 +469,7 @@ impl<'de> MyDeserialize<'de> for ComStmtExecute<'de> {
 /// Returns the parsed parameters and whether the packet used the `CLIENT_QUERY_ATTRIBUTES`
 /// layout.
 fn deserialize_params<'de>(
-    ctx: ComStmtExecuteCtx<'_>,
+    ctx: ComStmtExecuteCtx<'de>,
     flags: CursorType,
     buf: &mut ParseBuf<'de>,
 ) -> io::Result<(StmtExecuteParams<'de>, bool)> {
@@ -706,13 +508,10 @@ fn deserialize_params<'de>(
 
         return Ok((
             StmtExecuteParams {
-                bitmap: Vec::new(),
-                types: Vec::new(),
+                bitmap: &[],
+                types: Cow::Borrowed(&[]),
                 params: Vec::new(),
-                long_data: Vec::new(),
                 new_params_bound: true,
-                // Not known for a parsed packet; chunking does not apply to it.
-                chunk_size: MAX_PAYLOAD_LEN - 7,
                 inline_len: 0,
             },
             query_attributes,
@@ -723,12 +522,11 @@ fn deserialize_params<'de>(
 
     let bitmap = buf
         .checked_eat(num_params.div_ceil(8))
-        .ok_or_else(unexpected_buf_eof)?
-        .to_vec();
+        .ok_or_else(unexpected_buf_eof)?;
 
     let new_params_bound = buf.checked_eat_u8().ok_or_else(unexpected_buf_eof)? != 0;
 
-    let types = if new_params_bound {
+    let types: Cow<'de, [WireType]> = if new_params_bound {
         let mut types = Vec::with_capacity(num_params);
         for _ in 0..num_params {
             types.push(buf.parse::<WireType>(())?);
@@ -739,7 +537,7 @@ fn deserialize_params<'de>(
                     .ok_or_else(unexpected_buf_eof)?;
             }
         }
-        types
+        Cow::Owned(types)
     } else {
         let types = ctx.types.ok_or_else(|| {
             io::Error::new(
@@ -755,13 +553,8 @@ fn deserialize_params<'de>(
             ));
         }
 
-        types.to_vec()
+        Cow::Borrowed(types)
     };
-
-    let mut long_data = vec![false; num_params];
-    for &index in ctx.long_data {
-        long_data[index as usize] = true;
-    }
 
     let mut params = Vec::with_capacity(num_params);
     let mut inline_len = 0;
@@ -769,7 +562,7 @@ fn deserialize_params<'de>(
     for (index, &wire_type) in types.iter().enumerate() {
         let is_null = bitmap[index / 8] & (1 << (index % 8)) != 0;
 
-        let (param, mode) = if long_data[index] {
+        let (param, mode) = if ctx.long_data.contains(&(index as u16)) {
             (Param::raw_empty(wire_type), LongDataMode::External)
         } else if is_null || wire_type.column_type() == ColumnType::MYSQL_TYPE_NULL {
             (Param::raw_null(wire_type), LongDataMode::Never)
@@ -794,32 +587,11 @@ fn deserialize_params<'de>(
             bitmap,
             types,
             params,
-            long_data,
             new_params_bound,
-            chunk_size: MAX_PAYLOAD_LEN - 7,
             inline_len,
         },
         query_attributes,
     ))
-}
-
-/// Writes a length-encoded integer.
-fn put_lenenc_int(value: u64, buf: &mut Vec<u8>) {
-    match lenenc_int_len(value) {
-        1 => buf.put_u8(value as u8),
-        3 => {
-            buf.put_u8(0xfc);
-            buf.put_u16_le(value as u16);
-        }
-        4 => {
-            buf.put_u8(0xfd);
-            buf.put_slice(&(value as u32).to_le_bytes()[..3]);
-        }
-        _ => {
-            buf.put_u8(0xfe);
-            buf.put_u64_le(value);
-        }
-    }
 }
 
 fn trailing_params_bytes() -> io::Error {
@@ -982,7 +754,7 @@ impl<'a> LongDataParam<'a> {
     /// An empty value yields one empty chunk: the server has to enter the long data state even
     /// for an empty value.
     pub fn chunks(&self, chunk_size: usize) -> impl Iterator<Item = &[u8]> {
-        let data = match self.param.param().data() {
+        let data = match self.param.as_ref().data() {
             ParamData::Bytes(data) => data.as_ref(),
             _ => &[],
         };
@@ -1176,7 +948,7 @@ impl StmtExecuteRequestBuilder {
 
         let mode = param.long_data_policy();
         let is_null =
-            param.param().data().is_null() || param.param().param_type() == Some(ParamType::Null);
+            param.as_ref().data().is_null() || param.as_ref().param_type() == Some(ParamType::Null);
         let is_raw = param.is_raw();
         let supports_long_data = supports_long_data(wire_type.column_type());
 
@@ -1193,12 +965,12 @@ impl StmtExecuteRequestBuilder {
                 if !supports_long_data {
                     return Err(StmtExecuteError::LongDataNotSupported {
                         index,
-                        ty: param.param().param_type().unwrap_or(ParamType::Null),
+                        ty: param.as_ref().param_type().unwrap_or(ParamType::Null),
                     });
                 }
 
                 if mode == LongDataMode::External
-                    && !matches!(param.param().data(), ParamData::Bytes(data) if data.is_empty())
+                    && !matches!(param.as_ref().data(), ParamData::Bytes(data) if data.is_empty())
                 {
                     return Err(StmtExecuteError::ExternalWithData { index });
                 }
@@ -1247,8 +1019,7 @@ impl StmtExecuteRequestBuilder {
         let name = match name {
             Some(name) => {
                 let start = self.names.len();
-                put_lenenc_int(name.len() as u64, &mut self.names);
-                self.names.extend_from_slice(name.as_bytes());
+                self.names.put_lenenc_str(name.as_bytes());
                 start..self.names.len()
             }
             None => {
@@ -1349,7 +1120,7 @@ impl StmtExecuteRequestBuilder {
         body.extend_from_slice(&1_u32.to_le_bytes());
 
         if self.query_attributes {
-            put_lenenc_int(count as u64, &mut body);
+            body.put_lenenc_int(count as u64);
         }
 
         if count > 0 {
