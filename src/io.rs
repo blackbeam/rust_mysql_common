@@ -111,12 +111,13 @@ macro_rules! eat_num {
         #[doc = "Consumes a number from the head of the buffer."]
         pub fn $name(&mut self) -> $t {
             const SIZE: usize = $size;
-            let mut x: $t = 0;
-            let bytes = self.eat(SIZE);
-            for (i, b) in bytes.iter().enumerate() {
-                x |= (*b as $t) << ((8 * i) + (8 * $offset));
-            }
-            $t::$fn(x)
+            let mut bytes = [0_u8; std::mem::size_of::<$t>()];
+            bytes[$offset..$offset + SIZE].copy_from_slice(self.eat(SIZE));
+            let x = $t::$fn(bytes);
+            // Sign-extend signed types from the fixed-width value. For
+            // unsigned types the high bits are zero, so this is a no-op.
+            const SHIFT: u32 = (8 * (std::mem::size_of::<$t>() - $size)) as u32;
+            (x << SHIFT) >> SHIFT
         }
 
         #[doc = "Consumes a number from the head of the buffer. Returns `None` if buffer is too small."]
@@ -224,26 +225,26 @@ impl<'a> ParseBuf<'a> {
     eat_num!(eat_i16_le, checked_eat_i16_le, i16::from_le_bytes);
     eat_num!(eat_u16_be, checked_eat_u16_be, u16::from_be_bytes);
     eat_num!(eat_i16_be, checked_eat_i16_be, i16::from_be_bytes);
-    eat_num!(eat_u24_le, checked_eat_u24_le, 3, 0, u32::from_le);
-    eat_num!(eat_i24_le, checked_eat_i24_le, 3, 0, i32::from_le);
-    eat_num!(eat_u24_be, checked_eat_u24_be, 3, 1, u32::from_be);
-    eat_num!(eat_i24_be, checked_eat_i24_be, 3, 1, i32::from_be);
+    eat_num!(eat_u24_le, checked_eat_u24_le, 3, 0, u32::from_le_bytes);
+    eat_num!(eat_i24_le, checked_eat_i24_le, 3, 0, i32::from_le_bytes);
+    eat_num!(eat_u24_be, checked_eat_u24_be, 3, 1, u32::from_be_bytes);
+    eat_num!(eat_i24_be, checked_eat_i24_be, 3, 1, i32::from_be_bytes);
     eat_num!(eat_u32_le, checked_eat_u32_le, u32::from_le_bytes);
     eat_num!(eat_i32_le, checked_eat_i32_le, i32::from_le_bytes);
     eat_num!(eat_u32_be, checked_eat_u32_be, u32::from_be_bytes);
     eat_num!(eat_i32_be, checked_eat_i32_be, i32::from_be_bytes);
-    eat_num!(eat_u40_le, checked_eat_u40_le, 5, 0, u64::from_le);
-    eat_num!(eat_i40_le, checked_eat_i40_le, 5, 0, i64::from_le);
-    eat_num!(eat_u40_be, checked_eat_u40_be, 5, 3, u64::from_be);
-    eat_num!(eat_i40_be, checked_eat_i40_be, 5, 3, i64::from_be);
-    eat_num!(eat_u48_le, checked_eat_u48_le, 6, 0, u64::from_le);
-    eat_num!(eat_i48_le, checked_eat_i48_le, 6, 0, i64::from_le);
-    eat_num!(eat_u48_be, checked_eat_u48_be, 6, 2, u64::from_be);
-    eat_num!(eat_i48_be, checked_eat_i48_be, 6, 2, i64::from_be);
-    eat_num!(eat_u56_le, checked_eat_u56_le, 7, 0, u64::from_le);
-    eat_num!(eat_i56_le, checked_eat_i56_le, 7, 0, i64::from_le);
-    eat_num!(eat_u56_be, checked_eat_u56_be, 7, 1, u64::from_be);
-    eat_num!(eat_i56_be, checked_eat_i56_be, 7, 1, i64::from_be);
+    eat_num!(eat_u40_le, checked_eat_u40_le, 5, 0, u64::from_le_bytes);
+    eat_num!(eat_i40_le, checked_eat_i40_le, 5, 0, i64::from_le_bytes);
+    eat_num!(eat_u40_be, checked_eat_u40_be, 5, 3, u64::from_be_bytes);
+    eat_num!(eat_i40_be, checked_eat_i40_be, 5, 3, i64::from_be_bytes);
+    eat_num!(eat_u48_le, checked_eat_u48_le, 6, 0, u64::from_le_bytes);
+    eat_num!(eat_i48_le, checked_eat_i48_le, 6, 0, i64::from_le_bytes);
+    eat_num!(eat_u48_be, checked_eat_u48_be, 6, 2, u64::from_be_bytes);
+    eat_num!(eat_i48_be, checked_eat_i48_be, 6, 2, i64::from_be_bytes);
+    eat_num!(eat_u56_le, checked_eat_u56_le, 7, 0, u64::from_le_bytes);
+    eat_num!(eat_i56_le, checked_eat_i56_le, 7, 0, i64::from_le_bytes);
+    eat_num!(eat_u56_be, checked_eat_u56_be, 7, 1, u64::from_be_bytes);
+    eat_num!(eat_i56_be, checked_eat_i56_be, 7, 1, i64::from_be_bytes);
     eat_num!(eat_u64_le, checked_eat_u64_le, u64::from_le_bytes);
     eat_num!(eat_i64_le, checked_eat_i64_le, i64::from_le_bytes);
     eat_num!(eat_u64_be, checked_eat_u64_be, u64::from_be_bytes);
@@ -414,5 +415,51 @@ mod tests {
         let buf = ParseBuf(&[0, 1, 2, 3, 4, 5, 6]);
         assert_eq!(buf.clone().eat_u56_le(), 0x0006050403020100);
         assert_eq!(buf.clone().eat_u56_be(), 0x0000010203040506);
+    }
+
+    #[test]
+    fn fixed_width_signed_values_are_sign_extended() {
+        for (bytes, expected) in [
+            ([0xFF, 0xFF, 0xFF], -1),
+            ([0x00, 0x00, 0x80], -8_388_608),
+            ([0xFF, 0xFF, 0x7F], 8_388_607),
+            ([0x60, 0x79, 0xFE], -100_000),
+        ] {
+            assert_eq!(ParseBuf(&bytes).eat_i24_le(), expected);
+            let mut bytes = bytes;
+            bytes.reverse();
+            assert_eq!(ParseBuf(&bytes).eat_i24_be(), expected);
+        }
+
+        for expected in [-1_i64, -(1_i64 << 39), (1_i64 << 39) - 1] {
+            let le: [u8; 5] = expected.to_le_bytes()[..5].try_into().unwrap();
+            let be: [u8; 5] = expected.to_be_bytes()[3..].try_into().unwrap();
+            assert_eq!(ParseBuf(&le).eat_i40_le(), expected);
+            assert_eq!(ParseBuf(&be).eat_i40_be(), expected);
+        }
+
+        for expected in [-1_i64, -(1_i64 << 47), (1_i64 << 47) - 1] {
+            let le: [u8; 6] = expected.to_le_bytes()[..6].try_into().unwrap();
+            let be: [u8; 6] = expected.to_be_bytes()[2..].try_into().unwrap();
+            assert_eq!(ParseBuf(&le).eat_i48_le(), expected);
+            assert_eq!(ParseBuf(&be).eat_i48_be(), expected);
+        }
+
+        for expected in [-1_i64, -(1_i64 << 55), (1_i64 << 55) - 1] {
+            let le: [u8; 7] = expected.to_le_bytes()[..7].try_into().unwrap();
+            let be: [u8; 7] = expected.to_be_bytes()[1..].try_into().unwrap();
+            assert_eq!(ParseBuf(&le).eat_i56_le(), expected);
+            assert_eq!(ParseBuf(&be).eat_i56_be(), expected);
+        }
+
+        // Unsigned readers must not sign-extend values with the high bit set.
+        assert_eq!(ParseBuf(&[0xFF; 3]).eat_u24_le(), (1_u32 << 24) - 1);
+        assert_eq!(ParseBuf(&[0xFF; 3]).eat_u24_be(), (1_u32 << 24) - 1);
+        assert_eq!(ParseBuf(&[0xFF; 5]).eat_u40_le(), (1_u64 << 40) - 1);
+        assert_eq!(ParseBuf(&[0xFF; 5]).eat_u40_be(), (1_u64 << 40) - 1);
+        assert_eq!(ParseBuf(&[0xFF; 6]).eat_u48_le(), (1_u64 << 48) - 1);
+        assert_eq!(ParseBuf(&[0xFF; 6]).eat_u48_be(), (1_u64 << 48) - 1);
+        assert_eq!(ParseBuf(&[0xFF; 7]).eat_u56_le(), (1_u64 << 56) - 1);
+        assert_eq!(ParseBuf(&[0xFF; 7]).eat_u56_be(), (1_u64 << 56) - 1);
     }
 }
