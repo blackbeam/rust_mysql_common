@@ -1647,7 +1647,7 @@ impl<'de> MyDeserialize<'de> for HandshakePacket<'de> {
         let mariadb_capabilities: RawConst<LeU32, MariadbCapabilities> = sbuf.parse_unchecked(())?;
         let mut scramble_2 = None;
         if capabilities_1.0 & CapabilityFlags::CLIENT_SECURE_CONNECTION.bits() > 0 {
-            let len = max(13, auth_plugin_data_len.0 as i8 - 8) as usize;
+            let len = max(13, (auth_plugin_data_len.0 as usize).saturating_sub(8));
             scramble_2 = buf.parse(len).map(Some)?;
         }
         let mut auth_plugin_name = None;
@@ -4787,6 +4787,43 @@ mod test {
         let mut output = Vec::new();
         hsp.serialize(&mut output);
         assert_eq!(&output, HSP_3);
+    }
+
+    fn handshake_with_auth_plugin_data_len(
+        auth_plugin_data_len: u8,
+        scramble_2_len: usize,
+    ) -> Vec<u8> {
+        let mut packet = vec![0x0a];
+        packet.extend_from_slice(b"8.0.0\0");
+        packet.extend_from_slice(&[1, 0, 0, 0]);
+        packet.extend_from_slice(&[b'a'; 8]);
+        packet.push(0);
+        packet.extend_from_slice(&[0x00, 0x80]); // CLIENT_SECURE_CONNECTION
+        packet.push(0x21);
+        packet.extend_from_slice(&[0x02, 0x00]);
+        packet.extend_from_slice(&[0x08, 0x00]); // CLIENT_PLUGIN_AUTH
+        packet.push(auth_plugin_data_len);
+        packet.extend_from_slice(&[0; 10]);
+        packet.extend_from_slice(&vec![b'b'; scramble_2_len - 1]);
+        packet.push(0);
+        packet.extend_from_slice(b"mysql_native_password\0");
+        packet
+    }
+
+    #[test]
+    fn should_parse_handshake_packet_with_large_auth_plugin_data_len() {
+        for auth_plugin_data_len in 0x80..=0xff_u8 {
+            let scramble_2_len = usize::from(auth_plugin_data_len) - 8;
+            let packet = handshake_with_auth_plugin_data_len(auth_plugin_data_len, scramble_2_len);
+
+            let hsp = HandshakePacket::deserialize((), &mut ParseBuf(&packet)).unwrap();
+
+            assert_eq!(hsp.scramble_2_ref().unwrap().len(), scramble_2_len);
+            assert_eq!(
+                hsp.auth_plugin_name_ref(),
+                Some(&b"mysql_native_password"[..])
+            );
+        }
     }
 
     #[test]
