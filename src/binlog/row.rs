@@ -181,10 +181,8 @@ impl<'de> MyDeserialize<'de> for BinlogRow {
         let mut metadata_offset = Some(0);
 
         for i in 0..(num_columns as usize) {
-            let column_type = table_info.get_column_type(i);
-
             // TableMapEvent must define column type for the current column.
-            let column_type = match column_type {
+            let raw_column_type = match table_info.get_raw_column_type(i) {
                 Ok(Some(ty)) => ty,
                 Ok(None) => {
                     return Err(io::Error::new(io::ErrorKind::InvalidData, "No column type"));
@@ -194,17 +192,24 @@ impl<'de> MyDeserialize<'de> for BinlogRow {
 
             let column_meta = match metadata_offset
                 .and_then(|offset| columns_metadata.get(offset..))
-                .and_then(|ptr| column_type.get_metadata(ptr, false))
+                .and_then(|ptr| raw_column_type.get_metadata(ptr, false))
             {
                 Some((metadata, len)) => {
                     metadata_offset = metadata_offset.map(|offset| offset + len);
-                    metadata
+                    Some(metadata)
                 }
                 None => {
                     metadata_offset = None;
-                    &[]
+                    None
                 }
             };
+
+            // Resolving the real type only needs the column metadata, so it does not have
+            // to be looked up again (which would be quadratic for tables with many columns).
+            let column_type = TableMapEvent::resolve_real_type(raw_column_type, column_meta)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+
+            let column_meta = column_meta.unwrap_or(&[]);
 
             let is_partial = column_type == ColumnType::MYSQL_TYPE_JSON
                 && partial_cols

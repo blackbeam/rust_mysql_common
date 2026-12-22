@@ -209,41 +209,53 @@ impl<'a> TableMapEvent<'a> {
         }
     }
 
-    fn get_real_type(
-        &self,
-        col_idx: usize,
+    /// Resolves the real type of a column from its raw type and metadata.
+    ///
+    /// This is the same mapping that [`TableMapEvent::get_column_type`] applies,
+    /// but it needs no access to the preceding columns, so callers that already
+    /// have the column metadata don't have to look it up again.
+    pub(crate) fn resolve_real_type(
         column_type: ColumnType,
+        metadata: Option<&[u8]>,
     ) -> Result<ColumnType, BadColumnType> {
         match column_type {
             ColumnType::MYSQL_TYPE_DATE => {
                 // This type has not been used since before row-based replication,
                 // so we can safely assume that it really is MYSQL_TYPE_NEWDATE.
-                return Ok(ColumnType::MYSQL_TYPE_NEWDATE);
+                Ok(ColumnType::MYSQL_TYPE_NEWDATE)
             }
-            ColumnType::MYSQL_TYPE_STRING => {
-                let mut real_type = column_type as u8;
-                if let Some(metadata_bytes) = self.get_column_metadata(col_idx) {
-                    let f1 = metadata_bytes[0];
+            ColumnType::MYSQL_TYPE_STRING => match metadata {
+                Some(metadata) => {
+                    let mut real_type = ColumnType::MYSQL_TYPE_STRING as u8;
 
-                    if f1 != 0 {
+                    if let Some(&f1) = metadata.first()
+                        && f1 != 0
+                    {
                         real_type = f1 | 0x30;
                     }
 
                     match real_type {
-                        247 => return Ok(ColumnType::MYSQL_TYPE_ENUM),
-                        248 => return Ok(ColumnType::MYSQL_TYPE_SET),
-                        254 => return Ok(ColumnType::MYSQL_TYPE_STRING),
+                        247 => Ok(ColumnType::MYSQL_TYPE_ENUM),
+                        248 => Ok(ColumnType::MYSQL_TYPE_SET),
+                        254 => Ok(ColumnType::MYSQL_TYPE_STRING),
                         x => {
                             // this event seems to be malformed
-                            return Err(BadColumnType::Unexpected(x));
+                            Err(BadColumnType::Unexpected(x))
                         }
-                    };
+                    }
                 }
-            }
-            _ => (),
+                None => Ok(column_type),
+            },
+            _ => Ok(column_type),
         }
+    }
 
-        Ok(column_type)
+    fn get_real_type(
+        &self,
+        col_idx: usize,
+        column_type: ColumnType,
+    ) -> Result<ColumnType, BadColumnType> {
+        Self::resolve_real_type(column_type, self.get_column_metadata(col_idx))
     }
 }
 
@@ -1531,4 +1543,47 @@ fn iter_charset_helper<'a>(
         current += 1;
         result
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolves_real_column_type_from_metadata() {
+        use ColumnType::*;
+
+        assert_eq!(
+            TableMapEvent::resolve_real_type(MYSQL_TYPE_DATE, None),
+            Ok(MYSQL_TYPE_NEWDATE)
+        );
+
+        for (metadata, expected) in [
+            (None, MYSQL_TYPE_STRING),
+            (Some(&[0x00, 0x00][..]), MYSQL_TYPE_STRING),
+            (Some(&[0xF7, 0x00][..]), MYSQL_TYPE_ENUM),
+            (Some(&[0xF8, 0x00][..]), MYSQL_TYPE_SET),
+            (Some(&[0xFE, 0x00][..]), MYSQL_TYPE_STRING),
+        ] {
+            assert_eq!(
+                TableMapEvent::resolve_real_type(MYSQL_TYPE_STRING, metadata),
+                Ok(expected)
+            );
+        }
+
+        assert_eq!(
+            TableMapEvent::resolve_real_type(MYSQL_TYPE_STRING, Some(&[0x01, 0x00][..])),
+            Err(BadColumnType::Unexpected(0x31))
+        );
+
+        // Types without a special real type are returned unchanged.
+        assert_eq!(
+            TableMapEvent::resolve_real_type(MYSQL_TYPE_VARCHAR, Some(&[0x10, 0x00][..])),
+            Ok(MYSQL_TYPE_VARCHAR)
+        );
+        assert_eq!(
+            TableMapEvent::resolve_real_type(MYSQL_TYPE_LONG, None),
+            Ok(MYSQL_TYPE_LONG)
+        );
+    }
 }
