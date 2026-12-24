@@ -11,7 +11,7 @@ use num_bigint::BigUint;
 use regex::bytes::Regex;
 use std::mem::size_of;
 
-use crate::crypto::rsa::PubkeyError;
+use super::rsa::PubkeyError;
 
 /// Type of a der-encoded public key.
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Hash)]
