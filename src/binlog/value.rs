@@ -301,3 +301,43 @@ impl<'a> TryFrom<BinlogValue<'a>> for Value {
         }
     }
 }
+
+#[cfg(test)]
+mod test {
+    use super::BinlogValue;
+    use crate::{constants::ColumnType, io::ParseBuf, proto::MyDeserialize, value::Value};
+
+    #[test]
+    fn signed_int24_is_sign_extended() {
+        for (bytes, expected) in [
+            ([0xFF, 0xFF, 0xFF], -1),
+            ([0x00, 0x00, 0x80], -8_388_608),
+            ([0x60, 0x79, 0xFE], -100_000),
+        ] {
+            let value = BinlogValue::deserialize(
+                (ColumnType::MYSQL_TYPE_INT24, &[], false, false),
+                &mut ParseBuf(&bytes),
+            )
+            .unwrap();
+
+            assert_eq!(value, BinlogValue::Value(Value::Int(expected)));
+        }
+    }
+
+    #[test]
+    fn unsigned_int24_is_not_sign_extended() {
+        for (bytes, expected) in [
+            ([0x00, 0x00, 0x00], 0),
+            ([0x60, 0x79, 0xFE], 16_677_216),
+            ([0xFF, 0xFF, 0xFF], 16_777_215),
+        ] {
+            let value = BinlogValue::deserialize(
+                (ColumnType::MYSQL_TYPE_INT24, &[], true, false),
+                &mut ParseBuf(&bytes),
+            )
+            .unwrap();
+
+            assert_eq!(value, BinlogValue::Value(Value::Int(expected)));
+        }
+    }
+}
