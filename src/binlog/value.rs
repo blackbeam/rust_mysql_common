@@ -43,6 +43,24 @@ impl<'a> BinlogValue<'a> {
     }
 }
 
+/// Returns an error if `col_meta` contains fewer than `len` bytes.
+///
+/// Column metadata comes from a table map event, which may be truncated or
+/// malformed, so it must not be indexed blindly.
+fn require_column_meta(column_type: ColumnType, col_meta: &[u8], len: usize) -> io::Result<()> {
+    if col_meta.len() < len {
+        Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "Not enough metadata for column type {:?} (expected at least {} bytes)",
+                column_type, len
+            ),
+        ))
+    } else {
+        Ok(())
+    }
+}
+
 impl<'de> MyDeserialize<'de> for BinlogValue<'de> {
     const SIZE: Option<usize> = None;
     /// <col_type, col_meta, is_unsigned, is_partial>
@@ -57,11 +75,14 @@ impl<'de> MyDeserialize<'de> for BinlogValue<'de> {
         let mut length = 0_usize;
 
         if col_type == MYSQL_TYPE_TYPED_ARRAY {
+            require_column_meta(col_type, col_meta, 1)?;
             let type_byte = col_meta[0];
             col_type = ColumnType::try_from(type_byte).unwrap_or(col_type);
         }
 
         if col_type == MYSQL_TYPE_STRING {
+            require_column_meta(col_type, col_meta, 2)?;
+
             if col_meta[0] >= 1 {
                 let byte0 = col_meta[0] as usize;
                 let byte1 = col_meta[1] as usize;
@@ -137,12 +158,14 @@ impl<'de> MyDeserialize<'de> for BinlogValue<'de> {
                 )))
             }
             MYSQL_TYPE_BIT => {
+                require_column_meta(col_type, col_meta, 2)?;
                 let n_bits = col_meta[1] as usize * 8 + (col_meta[0] as usize);
                 let n_bytes = n_bits.div_ceil(8);
                 let bytes: &[u8] = buf.parse(n_bytes)?;
                 Ok(BinlogValue::Value(Bytes(bytes.into())))
             }
             MYSQL_TYPE_TIMESTAMP2 => {
+                require_column_meta(col_type, col_meta, 1)?;
                 let dec = col_meta[0];
                 let (sec, usec) = my_timestamp_from_binary(&mut *buf, dec)?;
                 if usec == 0 {
@@ -154,12 +177,14 @@ impl<'de> MyDeserialize<'de> for BinlogValue<'de> {
                 }
             }
             MYSQL_TYPE_DATETIME2 => {
+                require_column_meta(col_type, col_meta, 1)?;
                 let dec = col_meta[0];
                 my_datetime_packed_from_binary(&mut *buf, dec as u32)
                     .map(datetime_from_packed)
                     .map(BinlogValue::Value)
             }
             MYSQL_TYPE_TIME2 => {
+                require_column_meta(col_type, col_meta, 1)?;
                 let dec = col_meta[0];
                 my_time_packed_from_binary(&mut *buf, dec as u32)
                     .map(time_from_packed)
@@ -179,6 +204,7 @@ impl<'de> MyDeserialize<'de> for BinlogValue<'de> {
                 }
             }
             MYSQL_TYPE_NEWDECIMAL => {
+                require_column_meta(col_type, col_meta, 2)?;
                 // precision is the maximum number of decimal digits
                 let precision = col_meta[0] as usize;
                 // scale (aka decimals) is the number of decimal digits after the point
@@ -188,18 +214,22 @@ impl<'de> MyDeserialize<'de> for BinlogValue<'de> {
 
                 Ok(BinlogValue::Value(Bytes(dec.to_string().into_bytes())))
             }
-            MYSQL_TYPE_ENUM => match col_meta[1] {
-                1 => {
-                    let val = buf.parse::<RawInt<u8>>(())?;
-                    Ok(BinlogValue::Value(Int(*val as i64)))
+            MYSQL_TYPE_ENUM => {
+                require_column_meta(col_type, col_meta, 2)?;
+                match col_meta[1] {
+                    1 => {
+                        let val = buf.parse::<RawInt<u8>>(())?;
+                        Ok(BinlogValue::Value(Int(*val as i64)))
+                    }
+                    2 => {
+                        let val = buf.parse::<RawInt<LeU16>>(())?;
+                        Ok(BinlogValue::Value(Int(*val as i64)))
+                    }
+                    _ => Err(io::Error::new(io::ErrorKind::InvalidData, "Unknown ENUM")),
                 }
-                2 => {
-                    let val = buf.parse::<RawInt<LeU16>>(())?;
-                    Ok(BinlogValue::Value(Int(*val as i64)))
-                }
-                _ => Err(io::Error::new(io::ErrorKind::InvalidData, "Unknown ENUM")),
-            },
+            }
             MYSQL_TYPE_SET => {
+                require_column_meta(col_type, col_meta, 2)?;
                 let n_bytes = col_meta[1] as usize;
                 let bytes: &[u8] = buf.parse(n_bytes)?;
                 Ok(BinlogValue::Value(Bytes(bytes.into())))
@@ -210,6 +240,7 @@ impl<'de> MyDeserialize<'de> for BinlogValue<'de> {
             | MYSQL_TYPE_BLOB
             | MYSQL_TYPE_GEOMETRY
             | MYSQL_TYPE_VECTOR => {
+                require_column_meta(col_type, col_meta, 1)?;
                 let n_bytes = match col_meta[0] {
                     1 => *buf.parse::<RawInt<u8>>(())? as usize,
                     2 => *buf.parse::<RawInt<LeU16>>(())? as usize,
@@ -221,6 +252,7 @@ impl<'de> MyDeserialize<'de> for BinlogValue<'de> {
                 Ok(BinlogValue::Value(Bytes(bytes.into())))
             }
             MYSQL_TYPE_VARCHAR | MYSQL_TYPE_VAR_STRING => {
+                require_column_meta(col_type, col_meta, 2)?;
                 let type_len = (col_meta[0] as u16 | ((col_meta[1] as u16) << 8)) as usize;
                 let n_bytes = if type_len < 256 {
                     *buf.parse::<RawInt<u8>>(())? as usize
@@ -266,6 +298,46 @@ impl<'a> TryFrom<BinlogValue<'a>> for Value {
                 Ok(Value::Bytes(Vec::from(json.to_string())))
             }
             BinlogValue::JsonDiff(_) => Err(BinlogValueToValueError::JsonDiff),
+        }
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use super::BinlogValue;
+    use crate::{constants::ColumnType, io::ParseBuf, proto::MyDeserialize, value::Value};
+
+    #[test]
+    fn signed_int24_is_sign_extended() {
+        for (bytes, expected) in [
+            ([0xFF, 0xFF, 0xFF], -1),
+            ([0x00, 0x00, 0x80], -8_388_608),
+            ([0x60, 0x79, 0xFE], -100_000),
+        ] {
+            let value = BinlogValue::deserialize(
+                (ColumnType::MYSQL_TYPE_INT24, &[], false, false),
+                &mut ParseBuf(&bytes),
+            )
+            .unwrap();
+
+            assert_eq!(value, BinlogValue::Value(Value::Int(expected)));
+        }
+    }
+
+    #[test]
+    fn unsigned_int24_is_not_sign_extended() {
+        for (bytes, expected) in [
+            ([0x00, 0x00, 0x00], 0),
+            ([0x60, 0x79, 0xFE], 16_677_216),
+            ([0xFF, 0xFF, 0xFF], 16_777_215),
+        ] {
+            let value = BinlogValue::deserialize(
+                (ColumnType::MYSQL_TYPE_INT24, &[], true, false),
+                &mut ParseBuf(&bytes),
+            )
+            .unwrap();
+
+            assert_eq!(value, BinlogValue::Value(Value::Int(expected)));
         }
     }
 }

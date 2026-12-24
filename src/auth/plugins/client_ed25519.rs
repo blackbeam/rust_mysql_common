@@ -1,3 +1,11 @@
+//! MariaDB `client_ed25519` plugin.
+//!
+//! The plugin uses the SHA-512 digest of the password as an already-expanded
+//! Ed25519 private key. Standard Ed25519 APIs (and the seed-based
+//! [`CryptoProvider`](crate::crypto::provider::CryptoProvider) operations)
+//! accept a seed and hash it themselves, so this plugin keeps its own
+//! `curve25519-dalek` implementation instead of using the provider.
+
 pub const NONCE_BYTES: usize = 32;
 
 #[derive(Debug, Default)]
@@ -54,8 +62,8 @@ impl super::ChallengeResponsePlugin for ClientEd25519 {
         // dom2 is the empty string,
         // PH(M) = M is the provided message
         let small_k = Sha512::default()
-            .chain_update(&capital_r.to_bytes())
-            .chain_update(&capital_a.to_bytes())
+            .chain_update(capital_r.to_bytes())
+            .chain_update(capital_a.to_bytes())
             .chain_update(nonce)
             .finalize();
 
