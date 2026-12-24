@@ -98,6 +98,7 @@ implementing the [`ChallengeResponsePlugin`] trait.
 | `builtin_crypto` | Built-in crypto primitives used by `mysql_native_password`, `caching_sha2_password` and `sha256_password` | 🟢      |
 | `client_ed25519` | Enables [ed25519] authentication plugin support      | 🔴      |
 | `client_parsec`  | Enables [parsec] authentication plugin support       | 🔴      |
+| `zeroize`        | Best-effort wiping of the packet codec's buffers     | 🔴      |
 
 > The `compression` feature does not select a `flate2` backend by itself. Default
 > features use `flate2/zlib`; if you disable default features, enable one of

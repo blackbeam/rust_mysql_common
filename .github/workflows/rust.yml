@@ -34,5 +34,7 @@ jobs:
         run: cargo test --features test
       - name: Run tests without built-in crypto
         run: cargo test --no-default-features --features "flate2/zlib test"
+      - name: Run codec tests with zeroize
+        run: cargo test --features "test zeroize" --lib proto::codec
       - name: Run derive tests
         run: (cd derive && cargo test)

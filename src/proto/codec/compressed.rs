@@ -23,7 +23,7 @@ use std::{
     ptr::slice_from_raw_parts_mut,
 };
 
-use super::{ChunkInfo, PacketCodecError, PlainPacketCodec};
+use super::{BytesMutExt, ChunkInfo, PacketCodecError, PlainPacketCodec};
 use crate::constants::{DEFAULT_MAX_ALLOWED_PACKET, MAX_PAYLOAD_LEN, MIN_COMPRESS_LENGTH};
 
 /// Will compress all data from `src` to `dst`.
@@ -56,7 +56,7 @@ fn compress_with(
     }
 
     for chunk in src.chunks(min(MAX_PAYLOAD_LEN, max_allowed_packet)) {
-        dst.reserve(7 + chunk.len());
+        dst.reserve_wiping(7 + chunk.len());
 
         let compressed_len =
             if compression != Compression::none() && chunk.len() >= MIN_COMPRESS_LENGTH {
@@ -84,7 +84,7 @@ fn compress_with(
         seq_id = seq_id.wrapping_add(1);
     }
 
-    src.clear();
+    src.clear_wiping();
 
     Ok(seq_id)
 }
@@ -101,14 +101,19 @@ fn deflate_into(
 ) -> io::Result<Option<usize>> {
     deflater.reset();
     let dst_buf = &mut dst.chunk_mut()[7..7 + chunk.len()];
-    let status = unsafe {
+    let status = match unsafe {
         deflater.compress(
             chunk,
             &mut *slice_from_raw_parts_mut(dst_buf.as_mut_ptr(), dst_buf.len()),
             FlushCompress::Finish,
         )
-    }
-    .map_err(io::Error::other)?;
+    } {
+        Ok(status) => status,
+        Err(err) => {
+            dst.wipe_spare(7 + chunk.len());
+            return Err(io::Error::other(err));
+        }
+    };
 
     let compressed_len = deflater.total_out() as usize;
     if status == Status::StreamEnd && compressed_len < chunk.len() {
@@ -126,18 +131,25 @@ fn inflate_into(
     dst: &mut BytesMut,
 ) -> io::Result<()> {
     inflater.reset(true);
-    dst.reserve(plain_len);
+    dst.reserve_wiping(plain_len);
     let dst_buf = &mut dst.chunk_mut()[..plain_len];
-    let status = unsafe {
+    let status = match unsafe {
         inflater.decompress(
             compressed,
             &mut *slice_from_raw_parts_mut(dst_buf.as_mut_ptr(), dst_buf.len()),
             FlushDecompress::Finish,
         )
-    }
-    .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+    } {
+        Ok(status) => status,
+        Err(err) => {
+            // Partial plaintext may have been written to the spare capacity.
+            dst.wipe_spare(plain_len);
+            return Err(io::Error::new(io::ErrorKind::InvalidData, err));
+        }
+    };
 
     if status != Status::StreamEnd || inflater.total_out() != plain_len as u64 {
+        dst.wipe_spare(plain_len);
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "compressed packet does not inflate to its declared length",
@@ -200,6 +212,7 @@ impl CompData {
     ) -> io::Result<()> {
         match self {
             CompData::Uncompressed(_) => {
+                dst.reserve_wiping(payload.len());
                 dst.extend_from_slice(payload);
                 Ok(())
             }
@@ -263,7 +276,7 @@ impl CompDecoder {
                             self.decode_with(src, dst, max_allowed_packet, inflater)
                         }
                         None => {
-                            src.advance(7);
+                            src.advance_wiping(7);
                             Ok(Some(ChunkInfo::Last(seq_id)))
                         }
                     }
@@ -271,9 +284,9 @@ impl CompDecoder {
             }
             CompDecoder::Packet { seq_id, needed } => {
                 if src.len() >= 7 + needed.needed() {
-                    src.advance(7);
+                    src.advance_wiping(7);
                     needed.write_payload(&src[..needed.needed()], dst, inflater)?;
-                    src.advance(needed.needed());
+                    src.advance_wiping(needed.needed());
                     *self = CompDecoder::Idle;
                     Ok(Some(ChunkInfo::Last(seq_id)))
                 } else {
@@ -298,9 +311,9 @@ pub(super) struct CompPacketCodec {
     /// Compressed packet sequence id.
     comp_seq_id: u8,
     /// Buffer for decompressed input data.
-    in_buf: BytesMut,
+    pub(super) in_buf: BytesMut,
     /// Buffer for compressed output data.
-    out_buf: BytesMut,
+    pub(super) out_buf: BytesMut,
     /// Compressed packet decoder.
     comp_decoder: CompDecoder,
     /// Deflate stream for outgoing packets, kept for the connection's lifetime.
@@ -309,6 +322,14 @@ pub(super) struct CompPacketCodec {
     inflater: Option<Decompress>,
     /// Wrapped codec for plain MySql protocol.
     plain_codec: PlainPacketCodec,
+}
+
+#[cfg(feature = "zeroize")]
+impl Drop for CompPacketCodec {
+    fn drop(&mut self) {
+        self.in_buf.clear_wiping();
+        self.out_buf.clear_wiping();
+    }
 }
 
 impl CompPacketCodec {
@@ -374,6 +395,7 @@ impl CompPacketCodec {
             // After decoding, in_buf may be empty but still hold capacity
             // from previous large responses. Reclaim if over threshold.
             if self.in_buf.is_empty() && self.in_buf.capacity() > COMP_CODEC_SHRINK_THRESHOLD {
+                self.in_buf.clear_wiping();
                 self.in_buf = BytesMut::new();
             }
             return Ok(true);
@@ -405,21 +427,28 @@ impl CompPacketCodec {
         dst: &mut BytesMut,
         max_allowed_packet: usize,
     ) -> Result<(), PacketCodecError> {
-        self.plain_codec
-            .encode(packet, &mut self.out_buf, max_allowed_packet)?;
-
-        self.comp_seq_id = compress_with(
-            self.comp_seq_id,
-            self.level,
-            &mut self.deflater,
-            max_allowed_packet,
-            &mut self.out_buf,
-            dst,
-        )?;
+        let result = self
+            .plain_codec
+            .encode(packet, &mut self.out_buf, max_allowed_packet)
+            .and_then(|()| {
+                compress_with(
+                    self.comp_seq_id,
+                    self.level,
+                    &mut self.deflater,
+                    max_allowed_packet,
+                    &mut self.out_buf,
+                    dst,
+                )
+            });
+        if cfg!(feature = "zeroize") && result.is_err() {
+            self.out_buf.clear_wiping();
+        }
+        self.comp_seq_id = result?;
 
         // compress() drains out_buf but leaves allocated capacity behind.
         // Reclaim if over threshold to avoid holding megabytes idle.
         if self.out_buf.capacity() > COMP_CODEC_SHRINK_THRESHOLD {
+            self.out_buf.clear_wiping();
             self.out_buf = BytesMut::new();
         }
 

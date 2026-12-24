@@ -14,7 +14,10 @@
 use byteorder::{ByteOrder, LittleEndian};
 use bytes::{Buf, BufMut, BytesMut};
 
-use std::{cmp::min, num::NonZeroUsize};
+use std::{
+    cmp::{max, min},
+    num::NonZeroUsize,
+};
 
 #[cfg(feature = "compression")]
 use std::mem;
@@ -37,6 +40,81 @@ pub use self::compressed::{CompData, CompDecoder, Compression};
 #[cfg(feature = "compression")]
 use self::compressed::CompPacketCodec;
 
+/// Overwrites `bytes` with zeros if the `zeroize` feature is enabled.
+#[inline]
+fn wipe(bytes: &mut [u8]) {
+    #[cfg(feature = "zeroize")]
+    zeroize::Zeroize::zeroize(bytes);
+    #[cfg(not(feature = "zeroize"))]
+    let _ = bytes;
+}
+
+/// [`BytesMut`] operations that wipe the bytes they release when the `zeroize`
+/// feature is enabled.
+trait BytesMutExt {
+    /// Same as [`BytesMut::reserve`].
+    ///
+    /// If the `zeroize` feature is enabled and the buffer needs to grow, the live
+    /// bytes are moved into a new allocation and wiped from the old one, because
+    /// [`BytesMut::reserve`] may release or reuse the old allocation without
+    /// clearing it.
+    fn reserve_wiping(&mut self, additional: usize);
+
+    /// Wipes the first `len` bytes of spare capacity if the `zeroize` feature is
+    /// enabled.
+    #[cfg(feature = "compression")]
+    fn wipe_spare(&mut self, len: usize);
+
+    /// Same as [`BytesMut::clear`], but wipes the bytes first if the `zeroize`
+    /// feature is enabled.
+    #[cfg(feature = "compression")]
+    fn clear_wiping(&mut self);
+
+    /// Same as [`Buf::advance`], but wipes the skipped bytes first if the
+    /// `zeroize` feature is enabled.
+    fn advance_wiping(&mut self, count: usize);
+}
+
+impl BytesMutExt for BytesMut {
+    #[inline]
+    fn reserve_wiping(&mut self, additional: usize) {
+        if cfg!(feature = "zeroize") && additional > self.capacity() - self.len() {
+            let required = self
+                .len()
+                .checked_add(additional)
+                .expect("buffer capacity overflow");
+            let mut replacement = BytesMut::with_capacity(max(required, self.capacity() * 2));
+            replacement.extend_from_slice(self);
+            wipe(self);
+            *self = replacement;
+        } else {
+            self.reserve(additional);
+        }
+    }
+
+    #[cfg(feature = "compression")]
+    #[inline]
+    fn wipe_spare(&mut self, len: usize) {
+        #[cfg(feature = "zeroize")]
+        zeroize::Zeroize::zeroize(&mut self.spare_capacity_mut()[..len]);
+        #[cfg(not(feature = "zeroize"))]
+        let _ = (self, len);
+    }
+
+    #[cfg(feature = "compression")]
+    #[inline]
+    fn clear_wiping(&mut self) {
+        wipe(self);
+        self.clear();
+    }
+
+    #[inline]
+    fn advance_wiping(&mut self, count: usize) {
+        wipe(&mut self[..count]);
+        self.advance(count);
+    }
+}
+
 /// Will split given `packet` to MySql packet chunks and write into `dst`.
 ///
 /// Chunk ids will start with given `seq_id`.
@@ -44,7 +122,7 @@ use self::compressed::CompPacketCodec;
 /// Resulting sequence id will be returned.
 pub fn packet_to_chunks<T: Buf>(mut seq_id: u8, packet: &mut T, dst: &mut BytesMut) -> u8 {
     let extra_packet = packet.remaining().is_multiple_of(MAX_PAYLOAD_LEN);
-    dst.reserve(packet.remaining() + (packet.remaining() / MAX_PAYLOAD_LEN) * 4 + 4);
+    dst.reserve_wiping(packet.remaining() + (packet.remaining() / MAX_PAYLOAD_LEN) * 4 + 4);
 
     while packet.has_remaining() {
         let mut chunk_len = min(packet.remaining(), MAX_PAYLOAD_LEN);
@@ -150,7 +228,7 @@ impl ChunkDecoder {
                             }
                         }
                         None => {
-                            src.advance(4);
+                            src.advance_wiping(4);
                             Ok(Some(ChunkInfo::Last(seq_id)))
                         }
                     }
@@ -158,10 +236,10 @@ impl ChunkDecoder {
             }
             ChunkDecoder::Chunk { seq_id, needed } => {
                 if src.len() >= 4 + needed.get() {
-                    src.advance(4);
+                    src.advance_wiping(4);
 
                     dst.put_slice(&src[..needed.get()]);
-                    src.advance(needed.get());
+                    src.advance_wiping(needed.get());
 
                     *self = ChunkDecoder::Idle;
 
@@ -182,6 +260,35 @@ impl ChunkDecoder {
 ///
 /// When the `compression` feature is enabled, the codec also supports the
 /// compressed protocol (see `PacketCodec::compress`).
+///
+/// # The `zeroize` feature
+///
+/// With the `zeroize` feature enabled the codec makes a best-effort attempt to wipe protocol
+/// bytes it has finished with. Precisely, it overwrites with zeros:
+///
+/// * bytes consumed from the `src` buffer passed to [`PacketCodec::decode`], before the buffer
+///   advances past them;
+/// * the compressed codec's internal staging buffers when they are cleared, when they have to
+///   grow (the old allocation is wiped after the live bytes are copied out), and when the
+///   codec is dropped;
+/// * partial output left in spare capacity by a failed inflate or deflate.
+///
+/// The following is **not** wiped, so this feature is not a guarantee that no copy of the
+/// data remains in memory:
+///
+/// * the internal state of the `flate2` compressor and decompressor (including the zlib
+///   sliding window, up to 32 KiB of recent plaintext), which `flate2` does not expose for
+///   wiping;
+/// * the output buffers owned by the caller: the decoded packet in the `dst` passed to
+///   [`PacketCodec::decode`] (including earlier allocations it releases when it grows,
+///   whether it is a `BytesMut` or a `Vec<u8>`), and the encoded bytes in the `dst` passed to
+///   [`PacketCodec::encode`] (when the codec itself has to grow that `dst`, the old
+///   allocation is wiped);
+/// * the packet passed to [`PacketCodec::encode`], and anything outside the codec such as
+///   socket buffers, the kernel, or copies made by the caller;
+/// * the plain (uncompressed) codec, which keeps no buffers of its own beyond `src`/`dst`.
+///
+/// Without the feature, behaviour is unchanged.
 #[derive(Debug)]
 pub struct PacketCodec {
     /// Maximum size of a packet for this codec.
@@ -400,6 +507,9 @@ impl PlainPacketCodec {
         Ok(())
     }
 }
+
+#[cfg(all(test, feature = "zeroize"))]
+mod zeroize_tests;
 
 #[cfg(test)]
 mod tests {
