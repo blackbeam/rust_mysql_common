@@ -54,17 +54,7 @@ impl<'a> ParsedNamedParams<'a> {
         for (i, c) in query.iter().enumerate() {
             let mut rematch = false;
             match state {
-                TopLevel => match c {
-                    b':' => state = MaybeInNamedParam,
-                    b'/' => state = MaybeInCComment1,
-                    b'-' => state = MaybeInDoubleDashComment1,
-                    b'#' => state = InSharpComment,
-                    b'\'' => state = InStringLiteral(b'\'', false),
-                    b'"' => state = InStringLiteral(b'"', false),
-                    b'?' => have_positional = true,
-                    b'`' => state = InQuotedIdentifier,
-                    _ => (),
-                },
+                TopLevel => rematch = true,
                 InStringLiteral(separator, in_escape) => match c {
                     _ if in_escape => state = InStringLiteral(separator, false),
                     x if *x == separator => state = TopLevel,
@@ -92,13 +82,14 @@ impl<'a> ParsedNamedParams<'a> {
                 }
                 MaybeInDoubleDashComment1 => match c {
                     b'-' => state = MaybeInDoubleDashComment2,
-                    _ => state = TopLevel,
+                    _ => rematch = true,
                 },
                 MaybeInDoubleDashComment2 => {
                     if c.is_ascii_whitespace() && *c != b'\n' {
                         state = InDoubleDashComment
-                    } else {
-                        state = TopLevel
+                    } else if *c != b'-' {
+                        // the last two dashes of `--- ` still open a comment
+                        rematch = true
                     }
                 }
                 InDoubleDashComment => {
@@ -108,10 +99,11 @@ impl<'a> ParsedNamedParams<'a> {
                 }
                 MaybeInCComment1 => match c {
                     b'*' => state = MaybeInCComment2,
-                    _ => state = TopLevel,
+                    _ => rematch = true,
                 },
                 MaybeInCComment2 => match c {
                     b'!' | b'+' => state = TopLevel, // extensions and optimizer hints
+                    b'*' => state = MaybeExitCComment,
                     _ => state = InCComment,
                 },
                 InCComment => {
@@ -121,6 +113,7 @@ impl<'a> ParsedNamedParams<'a> {
                 }
                 MaybeExitCComment => match c {
                     b'/' => state = TopLevel,
+                    b'*' => (),
                     _ => state = InCComment,
                 },
                 InQuotedIdentifier => {
@@ -130,11 +123,16 @@ impl<'a> ParsedNamedParams<'a> {
                 }
             }
             if rematch {
-                match c {
-                    b':' => state = MaybeInNamedParam,
-                    b'\'' => state = InStringLiteral(b'\'', false),
-                    b'"' => state = InStringLiteral(b'"', false),
-                    _ => state = TopLevel,
+                have_positional |= *c == b'?';
+                state = match c {
+                    b':' => MaybeInNamedParam,
+                    b'/' => MaybeInCComment1,
+                    b'-' => MaybeInDoubleDashComment1,
+                    b'#' => InSharpComment,
+                    b'\'' => InStringLiteral(b'\'', false),
+                    b'"' => InStringLiteral(b'"', false),
+                    b'`' => InQuotedIdentifier,
+                    _ => TopLevel,
                 }
             }
         }
@@ -271,6 +269,38 @@ mod test {
         let result = ParsedNamedParams::parse(b"INSERT INTO `my:table` VALUES (:foo)").unwrap();
         assert_eq!(result.query(), b"INSERT INTO `my:table` VALUES (?)");
         assert_eq!(result.params(), cows!(b"foo"));
+    }
+
+    #[test]
+    fn operator_before_quote_or_param() {
+        for query in [
+            &b"SELECT `price`-`discount` AS `my:name` FROM t"[..],
+            b"SELECT `total`/`seats` AS `my:name` FROM t",
+            b"SELECT 10-'1:a', 10/\"1:b\", 10--'1:c'",
+        ] {
+            let result = ParsedNamedParams::parse(query).unwrap();
+            assert_eq!(result.query(), query);
+            assert!(result.params().is_empty());
+        }
+
+        let result = ParsedNamedParams::parse(b"UPDATE t SET a = a-:foo, b = b/:bar").unwrap();
+        assert_eq!(result.query(), b"UPDATE t SET a = a-?, b = b/?");
+        assert_eq!(result.params(), cows!(b"foo", b"bar"));
+
+        ParsedNamedParams::parse(b"SELECT :a-?").unwrap_err();
+    }
+
+    #[test]
+    fn comment_next_to_param() {
+        let result = ParsedNamedParams::parse(
+            b"SELECT :a/* :x */, :b# :x\n, :c-- :x\n, /**/ :d /** :x **/, :e --- :x",
+        )
+        .unwrap();
+        assert_eq!(
+            result.query(),
+            b"SELECT ?/* :x */, ?# :x\n, ?-- :x\n, /**/ ? /** :x **/, ? --- :x"
+        );
+        assert_eq!(result.params(), cows!(b"a", b"b", b"c", b"d", b"e"));
     }
 
     #[test]
