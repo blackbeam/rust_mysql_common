@@ -13,14 +13,14 @@ use crate::{
     proto::codec::{PacketCodec, error::PacketCodecError},
 };
 
-use std::{
-    io::{
-        Error,
-        ErrorKind::{Interrupted, Other},
-        Read, Write,
-    },
-    ptr::slice_from_raw_parts_mut,
+use std::io::{
+    Error,
+    ErrorKind::{Interrupted, Other},
+    Read, Write,
 };
+
+/// Maximum number of bytes requested from the underlying reader at once.
+const READ_BUF_SIZE: usize = 64 * 1024;
 
 // stolen from futures-rs
 macro_rules! with_interrupt {
@@ -49,6 +49,7 @@ pub struct MySyncFramed<T> {
     eof: bool,
     in_buf: BytesMut,
     out_buf: BytesMut,
+    read_buf: Vec<u8>,
     codec: PacketCodec,
     stream: T,
 }
@@ -60,6 +61,7 @@ impl<T> MySyncFramed<T> {
             eof: false,
             in_buf: BytesMut::with_capacity(DEFAULT_MAX_ALLOWED_PACKET),
             out_buf: BytesMut::with_capacity(DEFAULT_MAX_ALLOWED_PACKET),
+            read_buf: Vec::new(),
             codec: PacketCodec::default(),
             stream,
         }
@@ -96,6 +98,7 @@ impl<T> MySyncFramed<T> {
             eof: false,
             in_buf,
             out_buf,
+            read_buf: Vec::new(),
             codec,
             stream,
         }
@@ -154,17 +157,21 @@ where
             } else {
                 match self.codec.decode(&mut self.in_buf, dst)? {
                     true => return Ok(true),
-                    false => unsafe {
+                    false => {
                         self.in_buf.reserve(1);
-                        match with_interrupt!(self.stream.read(&mut *slice_from_raw_parts_mut(
-                            self.in_buf.chunk_mut().as_mut_ptr(),
-                            self.in_buf.chunk_mut().len()
-                        ))) {
-                            Ok(0) => self.eof = true,
-                            Ok(x) => self.in_buf.advance_mut(x),
-                            Err(err) => return Err(From::from(err)),
+                        // `Read::read` requires an initialized buffer. Reuse a
+                        // staging buffer instead of exposing `in_buf`'s
+                        // uninitialized spare capacity to it.
+                        let read_len =
+                            (self.in_buf.capacity() - self.in_buf.len()).min(READ_BUF_SIZE);
+                        if self.read_buf.len() < read_len {
+                            self.read_buf.resize(read_len, 0);
                         }
-                    },
+                        match with_interrupt!(self.stream.read(&mut self.read_buf[..read_len]))? {
+                            0 => self.eof = true,
+                            n => self.in_buf.extend_from_slice(&self.read_buf[..n]),
+                        }
+                    }
                 }
             }
         }
@@ -199,6 +206,32 @@ mod tests {
         assert_eq!(dst, vec![0_u8; MAX_PAYLOAD_LEN]);
         dst.clear();
         assert!(!framed.next_packet(&mut dst).unwrap());
+    }
+
+    #[test]
+    fn next_packet_with_read_that_does_not_write_to_buffer() {
+        // A safe `Read` implementation may return `Ok(n)` without writing to
+        // the buffer. The buffer passed to it must still be initialized.
+        struct ReadWithoutWriting {
+            left: usize,
+        }
+
+        impl std::io::Read for ReadWithoutWriting {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if self.left == 0 || buf.is_empty() {
+                    return Ok(0);
+                }
+                let n = self.left.min(buf.len());
+                self.left -= n;
+                Ok(n)
+            }
+        }
+
+        let mut framed = MySyncFramed::new(ReadWithoutWriting { left: 4 });
+        let mut dst = vec![];
+        // The decoded result depends on the initialized contents of the buffer.
+        // What matters here is that this call is memory-safe (run under Miri).
+        drop(framed.next_packet(&mut dst));
     }
 
     #[test]
