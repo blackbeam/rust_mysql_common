@@ -49,52 +49,70 @@ fn wipe(bytes: &mut [u8]) {
     let _ = bytes;
 }
 
-/// Overwrites the first `len` bytes of spare capacity of `buf` with zeros if the `zeroize`
+/// [`BytesMut`] operations that wipe the bytes they release when the `zeroize`
 /// feature is enabled.
-#[cfg(feature = "compression")]
-#[inline]
-fn wipe_spare(buf: &mut BytesMut, len: usize) {
-    #[cfg(feature = "zeroize")]
-    zeroize::Zeroize::zeroize(&mut buf.spare_capacity_mut()[..len]);
-    #[cfg(not(feature = "zeroize"))]
-    let _ = (buf, len);
+trait BytesMutExt {
+    /// Same as [`BytesMut::reserve`].
+    ///
+    /// If the `zeroize` feature is enabled and the buffer needs to grow, the live
+    /// bytes are moved into a new allocation and wiped from the old one, because
+    /// [`BytesMut::reserve`] may release or reuse the old allocation without
+    /// clearing it.
+    fn reserve_wiping(&mut self, additional: usize);
+
+    /// Wipes the first `len` bytes of spare capacity if the `zeroize` feature is
+    /// enabled.
+    #[cfg(feature = "compression")]
+    fn wipe_spare(&mut self, len: usize);
+
+    /// Same as [`BytesMut::clear`], but wipes the bytes first if the `zeroize`
+    /// feature is enabled.
+    #[cfg(feature = "compression")]
+    fn clear_wiping(&mut self);
+
+    /// Same as [`Buf::advance`], but wipes the skipped bytes first if the
+    /// `zeroize` feature is enabled.
+    fn advance_wiping(&mut self, count: usize);
 }
 
-/// Same as [`BytesMut::reserve`].
-///
-/// If the `zeroize` feature is enabled and `buf` needs to grow, the live bytes are moved
-/// into a new allocation and wiped from the old one, because `BytesMut::reserve` may
-/// release or reuse the old allocation without clearing it.
-#[inline]
-fn reserve_wiping(buf: &mut BytesMut, additional: usize) {
-    if cfg!(feature = "zeroize") && additional > buf.capacity() - buf.len() {
-        let required = buf
-            .len()
-            .checked_add(additional)
-            .expect("buffer capacity overflow");
-        let mut replacement = BytesMut::with_capacity(max(required, buf.capacity() * 2));
-        replacement.extend_from_slice(buf);
-        wipe(buf);
-        *buf = replacement;
-    } else {
-        buf.reserve(additional);
+impl BytesMutExt for BytesMut {
+    #[inline]
+    fn reserve_wiping(&mut self, additional: usize) {
+        if cfg!(feature = "zeroize") && additional > self.capacity() - self.len() {
+            let required = self
+                .len()
+                .checked_add(additional)
+                .expect("buffer capacity overflow");
+            let mut replacement = BytesMut::with_capacity(max(required, self.capacity() * 2));
+            replacement.extend_from_slice(self);
+            wipe(self);
+            *self = replacement;
+        } else {
+            self.reserve(additional);
+        }
     }
-}
 
-/// Same as [`BytesMut::clear`], but wipes the bytes first if the `zeroize` feature is enabled.
-#[cfg(feature = "compression")]
-#[inline]
-fn clear_wiping(buf: &mut BytesMut) {
-    wipe(buf);
-    buf.clear();
-}
+    #[cfg(feature = "compression")]
+    #[inline]
+    fn wipe_spare(&mut self, len: usize) {
+        #[cfg(feature = "zeroize")]
+        zeroize::Zeroize::zeroize(&mut self.spare_capacity_mut()[..len]);
+        #[cfg(not(feature = "zeroize"))]
+        let _ = (self, len);
+    }
 
-/// Same as [`Buf::advance`], but wipes the skipped bytes first if the `zeroize` feature is
-/// enabled.
-#[inline]
-fn advance_wiping(buf: &mut BytesMut, count: usize) {
-    wipe(&mut buf[..count]);
-    buf.advance(count);
+    #[cfg(feature = "compression")]
+    #[inline]
+    fn clear_wiping(&mut self) {
+        wipe(self);
+        self.clear();
+    }
+
+    #[inline]
+    fn advance_wiping(&mut self, count: usize) {
+        wipe(&mut self[..count]);
+        self.advance(count);
+    }
 }
 
 /// Will split given `packet` to MySql packet chunks and write into `dst`.
@@ -104,10 +122,7 @@ fn advance_wiping(buf: &mut BytesMut, count: usize) {
 /// Resulting sequence id will be returned.
 pub fn packet_to_chunks<T: Buf>(mut seq_id: u8, packet: &mut T, dst: &mut BytesMut) -> u8 {
     let extra_packet = packet.remaining().is_multiple_of(MAX_PAYLOAD_LEN);
-    reserve_wiping(
-        dst,
-        packet.remaining() + (packet.remaining() / MAX_PAYLOAD_LEN) * 4 + 4,
-    );
+    dst.reserve_wiping(packet.remaining() + (packet.remaining() / MAX_PAYLOAD_LEN) * 4 + 4);
 
     while packet.has_remaining() {
         let mut chunk_len = min(packet.remaining(), MAX_PAYLOAD_LEN);
@@ -213,7 +228,7 @@ impl ChunkDecoder {
                             }
                         }
                         None => {
-                            advance_wiping(src, 4);
+                            src.advance_wiping(4);
                             Ok(Some(ChunkInfo::Last(seq_id)))
                         }
                     }
@@ -221,10 +236,10 @@ impl ChunkDecoder {
             }
             ChunkDecoder::Chunk { seq_id, needed } => {
                 if src.len() >= 4 + needed.get() {
-                    advance_wiping(src, 4);
+                    src.advance_wiping(4);
 
                     dst.put_slice(&src[..needed.get()]);
-                    advance_wiping(src, needed.get());
+                    src.advance_wiping(needed.get());
 
                     *self = ChunkDecoder::Idle;
 
