@@ -146,6 +146,7 @@ pub mod crypto;
 pub mod io;
 pub mod misc;
 pub mod named_params;
+pub mod param;
 #[macro_use]
 pub mod packets;
 pub mod params;

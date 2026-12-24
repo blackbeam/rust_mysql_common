@@ -18,7 +18,6 @@ use std::{
     convert::TryFrom,
     fmt, io,
     marker::PhantomData,
-    mem,
     str::FromStr,
     sync::{Arc, LazyLock},
 };
@@ -27,9 +26,8 @@ use crate::{
     auth::plugins::{AuthProc, PluginInitError, mysql_native_password::SCRAMBLE_LENGTH},
     collations::CollationId,
     constants::{
-        CapabilityFlags, ColumnFlags, ColumnType, Command, CursorType, MAX_PAYLOAD_LEN,
-        MariadbBulkIndicator, MariadbCapabilities, SessionStateType, StatusFlags,
-        StmtBulkExecuteFlags, StmtExecuteParamFlags, StmtExecuteParamsFlags,
+        CapabilityFlags, ColumnFlags, ColumnType, Command, MariadbCapabilities, SessionStateType,
+        StatusFlags,
     },
     crypto::provider::CryptoProvider,
     io::{BufMutExt, ParseBuf},
@@ -41,14 +39,13 @@ use crate::{
                 BareBytes, ConstBytes, ConstBytesValue, EofBytes, LenEnc, NullBytes, U8Bytes,
                 U32Bytes,
             },
-            int::{ConstU8, ConstU32, LeU16, LeU24, LeU32, LeU32LowerHalf, LeU32UpperHalf, LeU64},
-            seq::{Seq, Unknown},
+            int::{ConstU8, LeU16, LeU24, LeU32, LeU32LowerHalf, LeU32UpperHalf, LeU64},
+            seq::Seq,
         },
         read_varlen_uint, unexpected_buf_eof, varlen_uint_size, write_varlen_uint,
     },
-    params::{Params, ParamsError},
     proto::{MyDeserialize, MySerialize},
-    value::{BinValue, ClientSide, SerializationSide, Value, ValueDeserializer},
+    value::SerializationSide,
 };
 
 use self::session_state_change::SessionStateChange;
@@ -102,8 +99,20 @@ macro_rules! define_const_bytes {
 }
 
 pub mod binlog_request;
+pub mod bulk_execute;
 pub mod caching_sha2_password;
 pub mod session_state_change;
+mod stmt_execute;
+
+pub use self::bulk_execute::{
+    BulkExecuteError, BulkExecuteRequest, BulkExecuteRequestBuilder, BulkExecuteRequestReader,
+    BulkExecuteRow, BulkExecuteRows, BulkParam, BulkRequestTypes,
+};
+
+pub use self::stmt_execute::{
+    ComStmtExecute, ComStmtExecuteCtx, ComStmtReset, LongDataMode, LongDataParam, ParamsMetadata,
+    StmtExecuteError, StmtExecuteParams, StmtExecuteRequest, StmtExecuteRequestBuilder, StmtParam,
+};
 
 define_const_bytes!(
     Catalog,
@@ -2602,170 +2611,6 @@ impl<T, U: AsRef<[u8]>> AsRef<[u8]> for NullBitmap<T, U> {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
-pub struct ComStmtExecuteRequestBuilder {
-    pub stmt_id: u32,
-}
-
-impl ComStmtExecuteRequestBuilder {
-    pub const NULL_BITMAP_OFFSET: usize = 10;
-
-    pub fn new(stmt_id: u32) -> Self {
-        Self { stmt_id }
-    }
-}
-
-impl ComStmtExecuteRequestBuilder {
-    pub fn build(self, params: &[Value]) -> (ComStmtExecuteRequest<'_>, bool) {
-        let bitmap_len = NullBitmap::<ClientSide>::bitmap_len(params.len());
-
-        let mut bitmap_bytes = vec![0; bitmap_len];
-        let mut bitmap = NullBitmap::<ClientSide, _>::from_bytes(&mut bitmap_bytes);
-        let params = params.iter().collect::<Vec<_>>();
-
-        let meta_len = params.len() * 2;
-
-        let mut data_len = 0;
-        for (i, param) in params.iter().enumerate() {
-            match param.bin_len() as usize {
-                0 => bitmap.set(i, true),
-                x => data_len += x,
-            }
-        }
-
-        let total_len = 10 + bitmap_len + 1 + meta_len + data_len;
-
-        let as_long_data = total_len > MAX_PAYLOAD_LEN;
-
-        (
-            ComStmtExecuteRequest {
-                com_stmt_execute: ConstU8::new(),
-                stmt_id: RawInt::new(self.stmt_id),
-                flags: Const::new(CursorType::CURSOR_TYPE_NO_CURSOR),
-                iteration_count: ConstU32::new(),
-                params_flags: Const::new(StmtExecuteParamsFlags::NEW_PARAMS_BOUND),
-                bitmap: RawBytes::new(bitmap_bytes),
-                params,
-                as_long_data,
-            },
-            as_long_data,
-        )
-    }
-}
-
-define_header!(
-    ComStmtExecuteHeader,
-    COM_STMT_EXECUTE,
-    InvalidComStmtExecuteHeader
-);
-
-define_const!(
-    ConstU32,
-    IterationCount,
-    InvalidIterationCount("Invalid iteration count for COM_STMT_EXECUTE"),
-    1
-);
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct ComStmtExecuteRequest<'a> {
-    com_stmt_execute: ComStmtExecuteHeader,
-    stmt_id: RawInt<LeU32>,
-    flags: Const<CursorType, u8>,
-    iteration_count: IterationCount,
-    // max params / bits per byte = 8192
-    bitmap: RawBytes<'a, BareBytes<8192>>,
-    params_flags: Const<StmtExecuteParamsFlags, u8>,
-    params: Vec<&'a Value>,
-    as_long_data: bool,
-}
-
-impl<'a> ComStmtExecuteRequest<'a> {
-    pub fn stmt_id(&self) -> u32 {
-        self.stmt_id.0
-    }
-
-    pub fn flags(&self) -> CursorType {
-        self.flags.0
-    }
-
-    pub fn bitmap(&self) -> &[u8] {
-        self.bitmap.as_bytes()
-    }
-
-    pub fn params_flags(&self) -> StmtExecuteParamsFlags {
-        self.params_flags.0
-    }
-
-    pub fn params(&self) -> &[&'a Value] {
-        self.params.as_ref()
-    }
-
-    pub fn as_long_data(&self) -> bool {
-        self.as_long_data
-    }
-}
-
-impl MySerialize for ComStmtExecuteRequest<'_> {
-    fn serialize(&self, buf: &mut Vec<u8>) {
-        self.com_stmt_execute.serialize(&mut *buf);
-        self.stmt_id.serialize(&mut *buf);
-        self.flags.serialize(&mut *buf);
-        self.iteration_count.serialize(&mut *buf);
-
-        if !self.params.is_empty() {
-            self.bitmap.serialize(&mut *buf);
-            self.params_flags.serialize(&mut *buf);
-        }
-
-        for param in &self.params {
-            let (column_type, flags) = match param {
-                Value::NULL => (ColumnType::MYSQL_TYPE_NULL, StmtExecuteParamFlags::empty()),
-                Value::Bytes(_) => (
-                    ColumnType::MYSQL_TYPE_VAR_STRING,
-                    StmtExecuteParamFlags::empty(),
-                ),
-                Value::Int(_) => (
-                    ColumnType::MYSQL_TYPE_LONGLONG,
-                    StmtExecuteParamFlags::empty(),
-                ),
-                Value::UInt(_) => (
-                    ColumnType::MYSQL_TYPE_LONGLONG,
-                    StmtExecuteParamFlags::UNSIGNED,
-                ),
-                Value::Float(_) => (ColumnType::MYSQL_TYPE_FLOAT, StmtExecuteParamFlags::empty()),
-                Value::Double(_) => (
-                    ColumnType::MYSQL_TYPE_DOUBLE,
-                    StmtExecuteParamFlags::empty(),
-                ),
-                Value::Date(..) => (
-                    ColumnType::MYSQL_TYPE_DATETIME,
-                    StmtExecuteParamFlags::empty(),
-                ),
-                Value::Time(..) => (ColumnType::MYSQL_TYPE_TIME, StmtExecuteParamFlags::empty()),
-            };
-
-            buf.put_slice(&[column_type as u8, flags.bits()]);
-        }
-
-        for param in &self.params {
-            match **param {
-                Value::Int(_)
-                | Value::UInt(_)
-                | Value::Float(_)
-                | Value::Double(_)
-                | Value::Date(..)
-                | Value::Time(..) => {
-                    param.serialize(buf);
-                }
-                Value::Bytes(_) if !self.as_long_data => {
-                    param.serialize(buf);
-                }
-                Value::Bytes(_) | Value::NULL => {}
-            }
-        }
-    }
-}
-
 define_header!(
     ComStmtSendLongDataHeader,
     COM_STMT_SEND_LONG_DATA,
@@ -2809,6 +2654,22 @@ impl MySerialize for ComStmtSendLongData<'_> {
     }
 }
 
+impl<'de> MyDeserialize<'de> for ComStmtSendLongData<'de> {
+    const SIZE: Option<usize> = None;
+    type Ctx = ();
+
+    fn deserialize((): Self::Ctx, buf: &mut ParseBuf<'de>) -> io::Result<Self> {
+        let mut sbuf: ParseBuf<'_> = buf.parse(7)?;
+
+        Ok(Self {
+            __header: sbuf.parse_unchecked(())?,
+            stmt_id: sbuf.parse_unchecked(())?,
+            param_index: sbuf.parse_unchecked(())?,
+            data: buf.parse(())?,
+        })
+    }
+}
+
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub struct ComStmtClose {
     pub stmt_id: u32,
@@ -2824,558 +2685,6 @@ impl MySerialize for ComStmtClose {
     fn serialize(&self, buf: &mut Vec<u8>) {
         buf.put_u8(Command::COM_STMT_CLOSE as u8);
         buf.put_u32_le(self.stmt_id);
-    }
-}
-
-/// Sends array of parameters to the server for the bulk execution of a prepared statement with
-/// COM_STMT_BULK_EXECUTE command. This command is MariaDB only and may not be used for queries w/out
-/// parameters and with empty parameter sets.
-#[derive(Debug, Clone, PartialEq)]
-pub struct ComStmtBulkExecuteRequestBuilder<'a> {
-    stmt_id: u32,
-    with_types: bool,
-    with_results: bool,
-    params_set: Vec<Vec<Value>>,
-    payload_len: usize,
-    arity: Option<usize>,
-    named_params: Option<&'a [Vec<u8>]>,
-    max_payload_len: usize, /* max_allowed_packet(if known) - 4 */
-}
-
-impl ComStmtBulkExecuteRequestBuilder<'_> {
-    pub fn new(
-        stmt_id: u32,
-        max_allowed_packet: usize,
-    ) -> ComStmtBulkExecuteRequestBuilder<'static> {
-        ComStmtBulkExecuteRequestBuilder {
-            stmt_id,
-            with_types: true,
-            with_results: false,
-            params_set: Vec::new(),
-            payload_len: 0,
-            arity: None,
-            named_params: None,
-            max_payload_len: max_allowed_packet - 4,
-        }
-    }
-
-    /// Use named parameters in the same order they were given in the SQL statement.
-    pub fn with_named_params<'a>(
-        self,
-        named_params: Option<&'a [Vec<u8>]>,
-    ) -> ComStmtBulkExecuteRequestBuilder<'a> {
-        ComStmtBulkExecuteRequestBuilder {
-            stmt_id: self.stmt_id,
-            with_types: self.with_types,
-            with_results: self.with_results,
-            params_set: self.params_set,
-            payload_len: self.payload_len,
-            arity: self.arity,
-            named_params,
-            max_payload_len: self.max_payload_len,
-        }
-    }
-
-    /// Send [`StmtBulkExecuteFlags::SEND_UNIT_RESULTS`] flag to the server.
-    ///
-    /// This feature is available since MariaDb v11.5.1 and requires
-    /// `MARIADB_CLIENT_BULK_UNIT_RESULTS` capability from the server.
-    pub fn with_results(self) -> Self {
-        ComStmtBulkExecuteRequestBuilder {
-            stmt_id: self.stmt_id,
-            with_types: self.with_types,
-            with_results: true,
-            params_set: self.params_set,
-            payload_len: self.payload_len,
-            arity: self.arity,
-            named_params: self.named_params,
-            max_payload_len: self.max_payload_len,
-        }
-    }
-
-    /// See [`ComStmtBulkExecuteRequestBuilder::add_row`].
-    pub fn add_params(
-        &mut self,
-        params: impl Into<Params>,
-    ) -> Result<Option<Vec<Value>>, BulkExecuteRequestBuilderError> {
-        self._add_params(params.into())
-    }
-
-    fn _add_params(
-        &mut self,
-        params: Params,
-    ) -> Result<Option<Vec<Value>>, BulkExecuteRequestBuilderError> {
-        self.add_row(params.into_values(self.named_params)?)
-    }
-
-    /// Adds a new row of parameters to the bulk execute request.
-    ///
-    /// Returns row back if adding it would exceed the max allowed packet size — practically
-    /// this means that you should call [`ComStmtBulkExecuteRequestBuilder::build`] to consume
-    /// all the rows added so far and then continue adding more rows to the next bulk request
-    /// starting from this returned row.
-    ///
-    /// # Error
-    ///
-    /// This function will emit an error if params' arity differs from previous
-    /// rows added to this builder or if row is larger than the max payload length
-    /// (max allowed packet - 4)
-    pub fn add_row(
-        &mut self,
-        params: Vec<Value>,
-    ) -> Result<Option<Vec<Value>>, BulkExecuteRequestBuilderError> {
-        let arity = self.arity.get_or_insert(params.len());
-        if params.len() != *arity {
-            return Err(BulkExecuteRequestError::MixedArity.into());
-        }
-
-        if self.with_types && self.payload_len == 0 {
-            self.payload_len = params.len() * 2;
-        }
-
-        let mut data_len = 0;
-
-        for p in &params {
-            // bin_len() includes length encoding bytes
-            match p.bin_len() as usize {
-                0 => data_len += 1,     // NULLs take 1 byte for the indicator
-                x => data_len += x + 1, // non-NULLs take their length + 1 byte for the indicator
-            }
-        }
-
-        // 7 = 1(command id) + 4 (stmt_id) + 2 (flags). If it's 1st row - we take it to return error
-        // later(when the packet is sent). In this way we can avoid eternal loops of trying to add this row.
-        if 7 + self.payload_len + data_len > self.max_payload_len {
-            if self.params_set.is_empty() {
-                return Err(BulkExecuteRequestError::RowTooLarge(params).into());
-            }
-            return Ok(Some(params));
-        }
-
-        self.params_set.push(params);
-        self.payload_len += data_len;
-
-        Ok(None)
-    }
-
-    pub fn has_rows(&self) -> bool {
-        !self.params_set.is_empty()
-    }
-
-    /// Builds `COM_STMT_BULK_EXECUTE` consuming rows added so far.
-    ///
-    /// After the call you can continue using [`ComStmtBulkExecuteRequestBuilder::add_row`]
-    /// to build next bulk request for this statement.
-    ///
-    /// # Error
-    ///
-    /// This will error if no rows was added to the builder.
-    pub fn build(&mut self) -> Result<ComStmtBulkExecuteRequest<'static>, BulkExecuteRequestError> {
-        let mut bulk_flags = StmtBulkExecuteFlags::empty();
-
-        if self.with_results {
-            bulk_flags.insert(StmtBulkExecuteFlags::SEND_UNIT_RESULTS);
-        }
-
-        if self.with_types {
-            bulk_flags.insert(StmtBulkExecuteFlags::SEND_TYPES_TO_SERVER);
-        }
-
-        self.with_types = false;
-        self.payload_len = 0;
-        ComStmtBulkExecuteRequest::new(self.stmt_id, bulk_flags, mem::take(&mut self.params_set))
-    }
-
-    /// See [`ComStmtBulkExecuteRequestBuilder::build_iter`].
-    pub fn build_params_iter(
-        &mut self,
-        input: impl IntoIterator<Item = impl Into<Params>>,
-    ) -> impl Iterator<Item = Result<ComStmtBulkExecuteRequest<'static>, BulkExecuteRequestBuilderError>>
-    {
-        let mut done = false;
-
-        macro_rules! transpose {
-            ($e:expr) => {
-                match $e {
-                    Ok(x) => x,
-                    Err(e) => {
-                        done = true;
-                        return Some(Err(e.into()));
-                    }
-                }
-            };
-        }
-
-        let mut input = input.into_iter().map(Into::into);
-        let mut stack = None;
-        std::iter::from_fn(move || {
-            if done {
-                return None;
-            }
-
-            let params_iter = stack
-                .take()
-                .map(Params::Positional)
-                .into_iter()
-                .chain(input.by_ref());
-
-            for params in params_iter {
-                if let Some(params) = transpose!(self.add_params(params)) {
-                    stack = Some(params);
-                    return Some(Ok(transpose!(self.build())));
-                }
-            }
-
-            if self.has_rows() {
-                return Some(Ok(transpose!(self.build())));
-            }
-
-            done = true;
-            None
-        })
-    }
-
-    /// It's a convenient wrapper over [`ComStmtBulkExecuteRequestBuilder::add_row`]
-    /// and [`ComStmtBulkExecuteRequestBuilder::build`] that converts a rows iterator
-    /// to a bulk requests iterator.
-    ///
-    /// # Error
-    ///
-    /// This won't error if the input iterator contains no rows — it'll just emit no bulk requests
-    /// but the iterator will emit an error if it encounters a row with different arity.
-    pub fn build_iter(
-        &mut self,
-        input: impl IntoIterator<Item = Vec<Value>>,
-    ) -> impl Iterator<Item = Result<ComStmtBulkExecuteRequest<'static>, BulkExecuteRequestBuilderError>>
-    {
-        self.build_params_iter(input.into_iter().map(Params::Positional))
-    }
-}
-
-define_header!(
-    ComStmtBulkExecuteHeader,
-    COM_STMT_BULK_EXECUTE,
-    InvalidComStmtBulkExecuteHeader
-);
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct StmtBulkExecuteParamType {
-    r#type: Const<ColumnType, u8>,
-    flags: Const<StmtExecuteParamFlags, u8>,
-}
-
-impl StmtBulkExecuteParamType {
-    pub fn new(r#type: ColumnType, flags: StmtExecuteParamFlags) -> Self {
-        Self {
-            r#type: Const::new(r#type),
-            flags: Const::new(flags),
-        }
-    }
-
-    pub fn from_value(value: &Value) -> Self {
-        let (r#type, flags) = match value {
-            Value::NULL => (ColumnType::MYSQL_TYPE_NULL, StmtExecuteParamFlags::empty()),
-            Value::Bytes(_) => (
-                ColumnType::MYSQL_TYPE_VAR_STRING,
-                StmtExecuteParamFlags::empty(),
-            ),
-            Value::Int(_) => (
-                ColumnType::MYSQL_TYPE_LONGLONG,
-                StmtExecuteParamFlags::empty(),
-            ),
-            Value::UInt(_) => (
-                ColumnType::MYSQL_TYPE_LONGLONG,
-                StmtExecuteParamFlags::UNSIGNED,
-            ),
-            Value::Float(_) => (ColumnType::MYSQL_TYPE_FLOAT, StmtExecuteParamFlags::empty()),
-            Value::Double(_) => (
-                ColumnType::MYSQL_TYPE_DOUBLE,
-                StmtExecuteParamFlags::empty(),
-            ),
-            Value::Date(..) => (
-                ColumnType::MYSQL_TYPE_DATETIME,
-                StmtExecuteParamFlags::empty(),
-            ),
-            Value::Time(..) => (ColumnType::MYSQL_TYPE_TIME, StmtExecuteParamFlags::empty()),
-        };
-
-        Self {
-            r#type: Const::new(r#type),
-            flags: Const::new(flags),
-        }
-    }
-
-    pub fn column_type(&self) -> ColumnType {
-        self.r#type.0
-    }
-
-    pub fn flags(&self) -> StmtExecuteParamFlags {
-        self.flags.0
-    }
-}
-
-impl<'de> MyDeserialize<'de> for StmtBulkExecuteParamType {
-    const SIZE: Option<usize> = Some(3);
-    type Ctx = ();
-
-    fn deserialize(_ctx: Self::Ctx, buf: &mut ParseBuf<'de>) -> io::Result<Self> {
-        Ok(Self {
-            r#type: buf.parse(())?,
-            flags: buf.parse(())?,
-        })
-    }
-}
-
-impl MySerialize for StmtBulkExecuteParamType {
-    fn serialize(&self, buf: &mut Vec<u8>) {
-        self.r#type.serialize(&mut *buf);
-        self.flags.serialize(&mut *buf);
-    }
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct StmtBulkExecuteParamValues {
-    values: Vec<StmtBulkExecuteParamValue>,
-}
-
-impl StmtBulkExecuteParamValues {
-    pub fn new(values: impl IntoIterator<Item = Value>) -> Self {
-        let values = values
-            .into_iter()
-            .map(StmtBulkExecuteParamValue::new)
-            .collect();
-        Self { values }
-    }
-}
-
-impl AsRef<[StmtBulkExecuteParamValue]> for StmtBulkExecuteParamValues {
-    fn as_ref(&self) -> &[StmtBulkExecuteParamValue] {
-        &self.values
-    }
-}
-
-impl<'de> MyDeserialize<'de> for StmtBulkExecuteParamValues {
-    const SIZE: Option<usize> = None;
-    type Ctx = Vec<(ColumnType, ColumnFlags)>;
-
-    fn deserialize(params: Self::Ctx, buf: &mut ParseBuf<'de>) -> io::Result<Self> {
-        let mut values = Vec::with_capacity(params.len());
-        for param in params {
-            values.push(StmtBulkExecuteParamValue::deserialize(param, &mut *buf)?);
-        }
-        Ok(Self { values })
-    }
-}
-
-impl MySerialize for StmtBulkExecuteParamValues {
-    fn serialize(&self, buf: &mut Vec<u8>) {
-        for value in &self.values {
-            value.serialize(&mut *buf);
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct StmtBulkExecuteParamValue {
-    indicator: Const<MariadbBulkIndicator, u8>,
-    value: Value,
-}
-
-impl StmtBulkExecuteParamValue {
-    pub fn new(value: Value) -> Self {
-        let indicator = if matches!(value, Value::NULL) {
-            MariadbBulkIndicator::BULK_INDICATOR_NULL
-        } else {
-            MariadbBulkIndicator::BULK_INDICATOR_NONE
-        };
-        Self {
-            indicator: Const::new(indicator),
-            value,
-        }
-    }
-
-    pub fn indicator(&self) -> MariadbBulkIndicator {
-        self.indicator.0
-    }
-
-    pub fn value(&self) -> &Value {
-        &self.value
-    }
-}
-
-impl<'de> MyDeserialize<'de> for StmtBulkExecuteParamValue {
-    const SIZE: Option<usize> = None;
-    type Ctx = (ColumnType, ColumnFlags);
-
-    fn deserialize(ctx: Self::Ctx, buf: &mut ParseBuf<'de>) -> io::Result<Self> {
-        let indicator = buf.parse::<Const<MariadbBulkIndicator, u8>>(())?;
-        let value = if *indicator == MariadbBulkIndicator::BULK_INDICATOR_NULL {
-            Value::NULL
-        } else {
-            ValueDeserializer::<BinValue>::deserialize(ctx, buf)?.0
-        };
-
-        Ok(Self { indicator, value })
-    }
-}
-
-impl MySerialize for StmtBulkExecuteParamValue {
-    fn serialize(&self, buf: &mut Vec<u8>) {
-        self.indicator.serialize(&mut *buf);
-        self.value.serialize(&mut *buf);
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, thiserror::Error)]
-pub enum BulkExecuteRequestError {
-    #[error("No parameters values given for the bulk operation")]
-    NoParams,
-    #[error("Mixed statement arity")]
-    MixedArity,
-    #[error("Got row bigger than max payload length")]
-    RowTooLarge(Vec<Value>),
-}
-
-#[derive(Debug, Clone, PartialEq, thiserror::Error)]
-pub enum BulkExecuteRequestBuilderError {
-    #[error(transparent)]
-    Request(#[from] BulkExecuteRequestError),
-    #[error(transparent)]
-    Params(#[from] ParamsError),
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct ComStmtBulkExecuteRequest<'a> {
-    header: ComStmtBulkExecuteHeader,
-    stmt_id: RawInt<LeU32>,
-    bulk_flags: Const<StmtBulkExecuteFlags, LeU16>,
-    types: Seq<'a, StmtBulkExecuteParamType, Unknown>,
-    values: StmtBulkExecuteParamValues,
-}
-
-impl<'a> ComStmtBulkExecuteRequest<'a> {
-    pub fn new(
-        stmt_id: u32,
-        bulk_flags: StmtBulkExecuteFlags,
-        values: Vec<Vec<Value>>,
-    ) -> Result<Self, BulkExecuteRequestError> {
-        let first = values.first().ok_or(BulkExecuteRequestError::NoParams)?;
-        let arity = first.len();
-
-        let mut types = if bulk_flags.contains(StmtBulkExecuteFlags::SEND_TYPES_TO_SERVER) {
-            first
-                .iter()
-                .map(StmtBulkExecuteParamType::from_value)
-                .collect::<Vec<_>>()
-        } else {
-            Vec::default()
-        };
-
-        for values in &values {
-            if values.len() != arity {
-                return Err(BulkExecuteRequestError::MixedArity);
-            }
-            let row_types = values
-                .iter()
-                .map(StmtBulkExecuteParamType::from_value)
-                .collect::<Vec<_>>();
-
-            // The point here is to find proper type for every param, i.e the type
-            // that covers param values in all rows.
-            // E.g. ColumnType::MYSQL_TYPE_NULL is a proper type only if all the
-            // values for the given param are NULLs
-            for (left, right) in types.iter_mut().zip(&row_types) {
-                if left != right {
-                    if left.column_type() == ColumnType::MYSQL_TYPE_NULL {
-                        *left = *right;
-                    } else if left.column_type() == right.column_type() {
-                        *left = StmtBulkExecuteParamType::new(
-                            right.column_type(),
-                            // if flag is required by a single param value,
-                            // then it must be given for the whole batch
-                            left.flags().union(right.flags()),
-                        )
-                    } else {
-                        // TODO: Values of different types are given for the same parameter
-                        //       within the batch. Not sure if server will always error here.
-                        // The error:
-                        //   ERROR 1210 (HY000): Incorrect arguments to mysqld_stmt_bulk_execute
-                    }
-                }
-            }
-        }
-
-        Ok(Self {
-            header: ConstU8::new(),
-            stmt_id: RawInt::new(stmt_id),
-            bulk_flags: Const::new(bulk_flags),
-            types: Seq::new(types),
-            values: StmtBulkExecuteParamValues::new(values.into_iter().flatten()),
-        })
-    }
-
-    pub fn stmt_id(&self) -> u32 {
-        self.stmt_id.0
-    }
-
-    pub fn bulk_flags(&self) -> StmtBulkExecuteFlags {
-        self.bulk_flags.0
-    }
-
-    pub fn types(&self) -> &[StmtBulkExecuteParamType] {
-        &self.types
-    }
-
-    pub fn values(&self) -> &StmtBulkExecuteParamValues {
-        &self.values
-    }
-}
-
-impl<'de> MyDeserialize<'de> for ComStmtBulkExecuteRequest<'de> {
-    const SIZE: Option<usize> = None;
-    type Ctx = Vec<(ColumnType, ColumnFlags)>;
-
-    fn deserialize(mut params: Self::Ctx, buf: &mut ParseBuf<'de>) -> io::Result<Self> {
-        let header = buf.parse(())?;
-        let stmt_id = buf.parse(())?;
-        let bulk_flags: Const<StmtBulkExecuteFlags, LeU16> = buf.parse(())?;
-        let types = if bulk_flags.contains(StmtBulkExecuteFlags::SEND_TYPES_TO_SERVER) {
-            let types: Seq<'_, StmtBulkExecuteParamType, Unknown> = buf.parse(params.len())?;
-            for (s_type, r#type) in types.iter().zip(params.iter_mut()) {
-                r#type.0 = *s_type.r#type;
-                r#type.1.set(
-                    ColumnFlags::UNSIGNED_FLAG,
-                    s_type.flags.contains(StmtExecuteParamFlags::UNSIGNED),
-                );
-            }
-            types
-        } else {
-            Seq::empty()
-        };
-        let values = buf.parse(params)?;
-
-        Ok(Self {
-            header,
-            stmt_id,
-            bulk_flags,
-            types,
-            values,
-        })
-    }
-}
-
-impl<'a> MySerialize for ComStmtBulkExecuteRequest<'a> {
-    fn serialize(&self, buf: &mut Vec<u8>) {
-        self.header.serialize(&mut *buf);
-        self.stmt_id.serialize(&mut *buf);
-        self.bulk_flags.serialize(&mut *buf);
-        if self
-            .bulk_flags
-            .contains(StmtBulkExecuteFlags::SEND_TYPES_TO_SERVER)
-        {
-            self.types.serialize(&mut *buf);
-        }
-        self.values.serialize(&mut *buf);
     }
 }
 

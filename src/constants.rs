@@ -8,6 +8,13 @@
 
 use std::convert::TryFrom;
 
+use bytes::BufMut;
+
+use crate::{
+    io::ParseBuf,
+    proto::{MyDeserialize, MySerialize},
+};
+
 pub static MAX_PAYLOAD_LEN: usize = 16_777_215;
 pub static DEFAULT_MAX_ALLOWED_PACKET: usize = 4 * 1024 * 1024;
 pub static MIN_COMPRESS_LENGTH: usize = 512;
@@ -402,6 +409,11 @@ my_bitflags! {
         const CURSOR_TYPE_READ_ONLY  = 1_u8;
         const CURSOR_TYPE_FOR_UPDATE = 2_u8;
         const CURSOR_TYPE_SCROLLABLE = 4_u8;
+        /// On when the client will send the parameter count even for 0 parameters.
+        ///
+        /// It is not a cursor flag: it tells the server that the packet contains the length-encoded
+        /// parameter count (`CLIENT_QUERY_ATTRIBUTES` layout).
+        const PARAMETER_COUNT_AVAILABLE = 8_u8;
     }
 }
 
@@ -808,6 +820,84 @@ impl TryFrom<u8> for ColumnType {
 impl From<ColumnType> for u8 {
     fn from(val: ColumnType) -> u8 {
         val as u8
+    }
+}
+
+/// Wire type of a prepared statement parameter.
+///
+/// Used only by `COM_STMT_EXECUTE` and `COM_STMT_BULK_EXECUTE`: the binary protocol keeps the
+/// MySQL column type and the parameter flags (for example `UNSIGNED`) side by side, and together
+/// they define how a parameter value is encoded. This is not the type of a result set column;
+/// use [`ColumnType`] and [`ColumnFlags`] for that.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct WireType {
+    column_type: ColumnType,
+    flags: StmtExecuteParamFlags,
+}
+
+impl WireType {
+    pub const fn new(column_type: ColumnType, flags: StmtExecuteParamFlags) -> Self {
+        Self { column_type, flags }
+    }
+
+    /// MySQL column type.
+    pub const fn column_type(self) -> ColumnType {
+        self.column_type
+    }
+
+    /// Parameter flags (e.g. `UNSIGNED`).
+    pub const fn flags(self) -> StmtExecuteParamFlags {
+        self.flags
+    }
+
+    /// Whether the value is unsigned.
+    pub fn is_unsigned(self) -> bool {
+        self.flags.contains(StmtExecuteParamFlags::UNSIGNED)
+    }
+
+    /// Wire encoding of this type: the column type byte followed by the parameter flags.
+    ///
+    /// Slice form of the [`MySerialize`] encoding: callers that own the destination buffer can
+    /// write a type array in place without building a temporary `Vec`.
+    pub(crate) fn as_bytes(self) -> [u8; 2] {
+        [self.column_type as u8, self.flags.bits()]
+    }
+}
+
+impl From<(ColumnType, StmtExecuteParamFlags)> for WireType {
+    fn from((column_type, flags): (ColumnType, StmtExecuteParamFlags)) -> Self {
+        Self::new(column_type, flags)
+    }
+}
+
+impl From<WireType> for (ColumnType, StmtExecuteParamFlags) {
+    fn from(wire_type: WireType) -> Self {
+        (wire_type.column_type, wire_type.flags)
+    }
+}
+
+impl MySerialize for WireType {
+    fn serialize(&self, buf: &mut Vec<u8>) {
+        buf.put_slice(&self.as_bytes());
+    }
+}
+
+impl<'de> MyDeserialize<'de> for WireType {
+    const SIZE: Option<usize> = Some(2);
+    type Ctx = ();
+
+    fn deserialize((): Self::Ctx, buf: &mut ParseBuf<'de>) -> std::io::Result<Self> {
+        let column_type = ColumnType::try_from(
+            buf.checked_eat_u8()
+                .ok_or_else(crate::misc::unexpected_buf_eof)?,
+        )
+        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
+        let flags = StmtExecuteParamFlags::from_bits_retain(
+            buf.checked_eat_u8()
+                .ok_or_else(crate::misc::unexpected_buf_eof)?,
+        );
+
+        Ok(Self::new(column_type, flags))
     }
 }
 
