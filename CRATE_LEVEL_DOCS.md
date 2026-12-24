@@ -87,6 +87,7 @@ implementing the [`ChallengeResponsePlugin`] trait.
 | `derive`         | Enables [`FromValue` and `FromRow` derive macros][2] | 🟢      |
 | `compression`    | Enables the compressed protocol (requires a `flate2` backend) | 🟢 |
 | `binlog`         | Binlog-related functionality                         | 🔴      |
+| `builtin_crypto` | Built-in crypto primitives used by `mysql_native_password`, `caching_sha2_password` and `sha256_password` | 🟢      |
 | `client_ed25519` | Enables [ed25519] authentication plugin support      | 🔴      |
 | `client_parsec`  | Enables [parsec] authentication plugin support       | 🔴      |
 | `zeroize`        | Best-effort wiping of the packet codec's buffers     | 🔴      |
@@ -95,6 +96,22 @@ implementing the [`ChallengeResponsePlugin`] trait.
 > features use `flate2/zlib`; if you disable default features, enable one of
 > `flate2/zlib`, `flate2/rust_backend`, `flate2/zlib-ng`, etc. together with
 > `compression`.
+
+Without the `builtin_crypto` feature the crate links no digest or cipher implementation.
+The `mysql_native_password`, `caching_sha2_password`, `sha256_password` and [parsec] plugins
+then return `Error::FeatureRequired`, and the built-in helpers (such as `crypto::encrypt`)
+are not available, unless a `CryptoProvider` is supplied. A host that needs its own
+digests, KDF, signatures or RSA can implement `CryptoProvider` and keep using the
+shipped plugins through `AuthPlugin::init_with_provider` (or the
+`*_with_crypto_provider` constructors), even with the `builtin_crypto` feature disabled
+
+`client_parsec` uses the provider for its PBKDF2, Ed25519 and random operations and
+brings the `pbkdf2` and `ed25519-dalek` dependencies with it. Without `client_parsec`
+the built-in provider does not include PBKDF2 or Ed25519 and the corresponding
+operations return an error. `client_ed25519` does not use the provider: it uses the
+SHA-512 digest of the password as an already-expanded Ed25519 key, which standard
+seed-based Ed25519 APIs do not accept, so it keeps its own `curve25519-dalek`
+implementation.
 
 [ed25519]: https://mariadb.com/kb/en/authentication-plugin-ed25519/
 [parsec]: https://mariadb.com/kb/en/authentication-plugin-parsec/

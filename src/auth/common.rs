@@ -10,9 +10,3 @@ where
         .last();
     left
 }
-
-pub(super) fn to_u8_32(bytes: impl AsRef<[u8]>) -> [u8; 32] {
-    let mut out = [0; 32];
-    out[..].copy_from_slice(bytes.as_ref());
-    out
-}
