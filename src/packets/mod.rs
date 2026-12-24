@@ -31,6 +31,7 @@ use crate::{
         MariadbBulkIndicator, MariadbCapabilities, SessionStateType, StatusFlags,
         StmtBulkExecuteFlags, StmtExecuteParamFlags, StmtExecuteParamsFlags,
     },
+    crypto::provider::CryptoProvider,
     io::{BufMutExt, ParseBuf},
     misc::{
         lenenc_str_len,
@@ -1343,6 +1344,17 @@ impl<'a> AuthPlugin<'a> {
     /// Initializes an authentication procedure for the plugin.
     pub fn init(&self) -> Result<AuthProc, PluginInitError> {
         AuthProc::init(self)
+    }
+
+    /// Initializes an authentication procedure with the given crypto provider.
+    ///
+    /// This allows to use the built-in plugins without the `builtin_crypto` feature,
+    /// for example with a custom digest and RSA implementation.
+    pub fn init_with_provider(
+        &self,
+        provider: Arc<dyn CryptoProvider>,
+    ) -> Result<AuthProc, PluginInitError> {
+        AuthProc::init_with_provider(self, provider)
     }
 
     /// Returns true if this auth plugin supports deterministic password hashing.

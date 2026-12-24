@@ -83,7 +83,7 @@ implementing the [`ChallengeResponsePlugin`] trait.
 | MysqlOldPassword      | Old md5-based MySql authentication plugin replaced by MysqlNativePassword            |
 | MysqlClearPassword    | Client-side plugin that sends the password in clear text                             |
 
-### Crate features
+## Crate features
 
 | Feature          | Description                                          | Default |
 | ---------------- | ---------------------------------------------------- | ------- |
@@ -95,7 +95,7 @@ implementing the [`ChallengeResponsePlugin`] trait.
 | `derive`         | Enables [`FromValue` and `FromRow` derive macros][2] | 🟢      |
 | `compression`    | Enables the compressed protocol (requires a `flate2` backend) | 🟢 |
 | `binlog`         | Binlog-related functionality                         | 🔴      |
-| `crypto`         | Built-in SHA-1, SHA-2 and RSA for the auth plugins   | 🟢      |
+| `builtin_crypto` | Built-in crypto primitives used by `mysql_native_password`, `caching_sha2_password` and `sha256_password` | 🟢      |
 | `client_ed25519` | Enables [ed25519] authentication plugin support      | 🔴      |
 | `client_parsec`  | Enables [parsec] authentication plugin support       | 🔴      |
 
@@ -104,15 +104,21 @@ implementing the [`ChallengeResponsePlugin`] trait.
 > `flate2/zlib`, `flate2/rust_backend`, `flate2/zlib-ng`, etc. together with
 > `compression`.
 
+Without the `builtin_crypto` feature the crate links no digest or cipher implementation.
+The `mysql_native_password`, `caching_sha2_password`, `sha256_password` and [parsec] plugins
+then return `Error::FeatureRequired`, and the built-in helpers (such as `crypto::encrypt`)
+are not available, unless a `CryptoProvider` is supplied. A host that needs its own
+digests, KDF, signatures or RSA can implement `CryptoProvider` and keep using the
+shipped plugins through `AuthPlugin::init_with_provider` (or the
+`*_with_crypto_provider` constructors), even with the `builtin_crypto` feature disabled
+
+`client_parsec` uses the provider for its PBKDF2, Ed25519 and random operations and
+brings the `pbkdf2` and `ed25519-dalek` dependencies with it. Without `client_parsec`
+the built-in provider does not include PBKDF2 or Ed25519 and the corresponding
+operations return an error. `client_ed25519` does not use the provider.
+
 [ed25519]: https://mariadb.com/kb/en/authentication-plugin-ed25519/
 [parsec]: https://mariadb.com/kb/en/authentication-plugin-parsec/
-
-Without the `crypto` feature the crate links no digest or cipher implementation.
-The `MysqlNativePassword`, `CachingSha2Password` and `Sha256Password` plugins then
-return `Error::FeatureRequired`, and the `crypto` module is not available. Callers that
-bring their own digests (for example a FIPS 140-3 validated module) can still compute the
-scrambles with `scramble_native_with` and `scramble_sha256_with`. `client_ed25519` and
-`client_parsec` enable `crypto`.
 
 ## Derive Macros
 

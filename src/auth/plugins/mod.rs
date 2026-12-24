@@ -1,9 +1,12 @@
+use std::sync::Arc;
+
 use crate::{
     auth::plugins::{
         caching_sha2_password::CachingSha2Password, client_ed25519::ClientEd25519,
         mysql_clear_password::MysqlClearPassword, mysql_native_password::MysqlNativePassword,
         mysql_old_password::MysqlOldPassword, parsec::Parsec, sha256_password::Sha256Password,
     },
+    crypto::provider::CryptoProvider,
     packets::AuthPlugin,
 };
 
@@ -38,15 +41,42 @@ pub enum PluginInitError {
 }
 
 impl AuthProc {
+    /// Initializes an authentication procedure with the built-in crypto provider.
+    ///
+    /// If the `builtin_crypto` feature is disabled, the plugins that need crypto
+    /// primitives return [`Error::FeatureRequired`] unless a provider is supplied
+    /// via [`AuthProc::init_with_provider`].
     pub fn init(plugin: &AuthPlugin<'_>) -> Result<AuthProc, PluginInitError> {
+        Self::init_with_optional_provider(plugin, None)
+    }
+
+    /// Initializes an authentication procedure with the given crypto provider.
+    ///
+    /// This allows to use the built-in plugins without the `builtin_crypto` feature,
+    /// for example with a custom crypto implementation.
+    pub fn init_with_provider(
+        plugin: &AuthPlugin<'_>,
+        provider: Arc<dyn CryptoProvider>,
+    ) -> Result<AuthProc, PluginInitError> {
+        Self::init_with_optional_provider(plugin, Some(provider))
+    }
+
+    fn init_with_optional_provider(
+        plugin: &AuthPlugin<'_>,
+        provider: Option<Arc<dyn CryptoProvider>>,
+    ) -> Result<AuthProc, PluginInitError> {
         match plugin {
             AuthPlugin::MysqlOldPassword => Ok(Self::MysqlOldPassword(Default::default())),
             AuthPlugin::MysqlClearPassword => Ok(Self::MysqlClearPassword(Default::default())),
-            AuthPlugin::MysqlNativePassword => Ok(Self::MysqlNativePassword(Default::default())),
-            AuthPlugin::CachingSha2Password => Ok(Self::CachingSha2Password(Default::default())),
+            AuthPlugin::MysqlNativePassword => Ok(Self::MysqlNativePassword(
+                MysqlNativePassword::new(provider),
+            )),
+            AuthPlugin::CachingSha2Password => Ok(Self::CachingSha2Password(
+                CachingSha2Password::new(provider),
+            )),
             AuthPlugin::Ed25519 => Ok(Self::ClientEd25519(Default::default())),
-            AuthPlugin::Parsec => Ok(Self::Parsec(Default::default())),
-            AuthPlugin::Sha256Password => Ok(Self::Sha256Password(Default::default())),
+            AuthPlugin::Parsec => Ok(Self::Parsec(Parsec::new(provider))),
+            AuthPlugin::Sha256Password => Ok(Self::Sha256Password(Sha256Password::new(provider))),
             AuthPlugin::Other(name) => {
                 Err(PluginInitError::UnsupportedPlugin(name.as_ref().to_owned()))
             }
@@ -186,7 +216,7 @@ pub trait ChallengeResponsePlugin {
     fn password_hash<C: Context>(&self, ctx: C) -> Option<Vec<u8>>;
 }
 
-#[cfg(all(test, not(feature = "crypto")))]
+#[cfg(all(test, not(feature = "builtin_crypto")))]
 mod test {
     use super::*;
 
@@ -220,9 +250,64 @@ mod test {
             let mut proc = AuthProc::init(&plugin).unwrap();
             assert_eq!(
                 proc.run(Ctx, &[0; 20]),
-                Err(Error::FeatureRequired("mysql_common/crypto"))
+                Err(Error::FeatureRequired("mysql_common/builtin_crypto"))
             );
             assert_eq!(proc.password_hash(Ctx), None);
         }
+    }
+}
+
+#[cfg(test)]
+mod provider_test {
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::crypto::provider::{CryptoError, CryptoProvider};
+    use crate::packets::AuthPlugin;
+
+    struct TestProvider;
+
+    impl CryptoProvider for TestProvider {
+        fn sha1(&self, _parts: &[&[u8]]) -> [u8; 20] {
+            [7; 20]
+        }
+        fn sha256(&self, _parts: &[&[u8]]) -> [u8; 32] {
+            [3; 32]
+        }
+        fn rsa_encrypt(&self, data: &[u8], _server_key_pem: &[u8]) -> Result<Vec<u8>, CryptoError> {
+            Ok(data.to_vec())
+        }
+    }
+
+    struct Ctx;
+
+    impl Context for Ctx {
+        fn pass(&self) -> &[u8] {
+            b"password"
+        }
+        fn is_ipc_transport(&self) -> bool {
+            false
+        }
+        fn is_tls_transport(&self) -> bool {
+            false
+        }
+        fn scramble(&self) -> &[u8] {
+            &[0; 20]
+        }
+        fn server_key_pem(&self) -> Option<&[u8]> {
+            None
+        }
+    }
+
+    #[test]
+    fn auth_proc_uses_the_supplied_provider() {
+        let mut proc = AuthPlugin::MysqlNativePassword
+            .init_with_provider(Arc::new(TestProvider))
+            .unwrap();
+        // The provider digest is constant, so the two XOR operands are equal.
+        assert_eq!(
+            proc.run(Ctx, &[0; 20]).unwrap(),
+            Response::last(vec![0; 20])
+        );
     }
 }
