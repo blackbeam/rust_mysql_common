@@ -103,6 +103,7 @@ fn chunk_decoder_wipes_consumed_input() {
     assert!(all_zero(ptr, 4 + payload.len()));
 }
 
+#[cfg(feature = "compression")]
 #[test]
 fn comp_decoder_wipes_consumed_input() {
     let payload = b"uncompressed-payload-in-a-compressed-envelope";
@@ -123,6 +124,7 @@ fn comp_decoder_wipes_consumed_input() {
     assert!(all_zero(ptr, 7 + payload.len()));
 }
 
+#[cfg(feature = "compression")]
 #[test]
 fn compress_wipes_its_input() {
     let mut src = BytesMut::from(&b"compression-input-payload"[..]);
@@ -149,20 +151,14 @@ fn growth_wipes_the_released_allocation() {
     assert_eq!(&dst[36..], &payload);
 }
 
+#[cfg(feature = "compression")]
 #[test]
 fn drop_wipes_the_compressed_codec_buffers() {
     let _guard = WATCH_LOCK.lock().unwrap();
     for watch_input in [true, false] {
-        let codec = CompPacketCodec {
-            level: Compression::default(),
-            comp_seq_id: 0,
-            in_buf: BytesMut::from(&b"pending-input"[..]),
-            out_buf: BytesMut::from(&b"pending-output"[..]),
-            comp_decoder: CompDecoder::Idle,
-            deflater: None,
-            inflater: None,
-            plain_codec: PlainPacketCodec::default(),
-        };
+        let mut codec = CompPacketCodec::new(Compression::default(), PlainPacketCodec::default());
+        codec.in_buf = BytesMut::from(&b"pending-input"[..]);
+        codec.out_buf = BytesMut::from(&b"pending-output"[..]);
         watch(if watch_input {
             &codec.in_buf
         } else {
@@ -173,6 +169,7 @@ fn drop_wipes_the_compressed_codec_buffers() {
     }
 }
 
+#[cfg(feature = "compression")]
 #[test]
 fn failed_inflate_wipes_partial_output() {
     let mut src = BytesMut::new();
@@ -196,6 +193,7 @@ fn failed_inflate_wipes_partial_output() {
     assert!(all_zero(ptr, 256));
 }
 
+#[cfg(feature = "compression")]
 #[test]
 fn compressed_round_trip_is_unchanged() {
     for level in [

@@ -93,10 +93,16 @@ implementing the [`ChallengeResponsePlugin`] trait.
 | `time`           | Enables `time` v0.3.x types support                  | 🔴      |
 | `frunk`          | Enables `FromRow` for `frunk::Hlist!` types          | 🔴      |
 | `derive`         | Enables [`FromValue` and `FromRow` derive macros][2] | 🟢      |
+| `compression`    | Enables the compressed protocol (requires a `flate2` backend) | 🟢 |
 | `binlog`         | Binlog-related functionality                         | 🔴      |
 | `client_ed25519` | Enables [ed25519] authentication plugin support      | 🔴      |
 | `client_parsec`  | Enables [parsec] authentication plugin support       | 🔴      |
 | `zeroize`        | Best-effort wiping of the packet codec's buffers     | 🔴      |
+
+> The `compression` feature does not select a `flate2` backend by itself. Default
+> features use `flate2/zlib`; if you disable default features, enable one of
+> `flate2/zlib`, `flate2/rust_backend`, `flate2/zlib-ng`, etc. together with
+> `compression`.
 
 [ed25519]: https://mariadb.com/kb/en/authentication-plugin-ed25519/
 [parsec]: https://mariadb.com/kb/en/authentication-plugin-parsec/

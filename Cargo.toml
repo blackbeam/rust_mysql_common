@@ -6,7 +6,6 @@ authors = ["blackbeam <aikorsky@gmail.com>"]
 name = "mysql_common"
 description = "MySql protocol primitives"
 license = "MIT OR Apache-2.0"
-homepage = "https://github.com/blackbeam/rust_mysql_common"
 documentation = "https://docs.rs/mysql_common"
 repository = "https://github.com/blackbeam/rust_mysql_common"
 keywords = ["mysql", "database"]
@@ -40,10 +39,10 @@ chrono = { version = "0.4.20", default-features = false, features = [
     "clock",
     "serde",
 ], optional = true }
-crc32fast = "1.2"
+crc32fast = { version = "1.2", optional = true }
 curve25519-dalek = { version = "5", optional = true }
 ed25519-dalek = { version = "3", features = ["rand_core"], optional = true }
-flate2 = { version = "1.0", default-features = false }
+flate2 = { version = "1.0", default-features = false, optional = true }
 frunk = { version = ">=0.5, <0.6", optional = true }
 getrandom = { version = "0.4", features = ["std"] }
 hex = "0.4"
@@ -96,10 +95,11 @@ strip = "debuginfo"
 incremental = false
 
 [features]
-default = ["flate2/zlib", "derive"]
+default = ["compression", "flate2/zlib", "derive"]
 test = ["derive", "time", "bindgen", "dep:cc", "dep:cmake", "dep:subprocess"]
+compression = ["dep:flate2"]
 derive = ["mysql-common-derive"]
-binlog = ["bitvec", "dep:zstd"]
+binlog = ["bitvec", "dep:zstd", "dep:crc32fast"]
 nightly = ["test"]
 
 bigdecimal = ['dep:bigdecimal']
@@ -116,6 +116,7 @@ zeroize = ['dep:zeroize']
 rustdoc-args = ["--cfg", "docsrs"]
 no-default-features = true
 features = [
+    "compression",
     "flate2/zlib",
     "time",
     "rust_decimal",
