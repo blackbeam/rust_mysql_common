@@ -1461,6 +1461,8 @@ impl<'a> OptionalMetaExtractor<'a> {
 
     /// Iterates over column indexes for columns that are primary keys.
     ///
+    /// Indexes are emitted in the order of columns in the key, so they aren't necessarily sorted.
+    ///
     /// Returns peekable iterator so that it is possible to observe next PK index.
     ///
     /// Emits nothing if there are no PK data in the optional metadata.

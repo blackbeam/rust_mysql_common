@@ -1337,4 +1337,60 @@ mod tests {
         assert!(found, "PREVIOUS_GTIDS_EVENT not found in binlog");
         Ok(())
     }
+
+    #[test]
+    fn primary_key_flags_do_not_depend_on_key_order() -> io::Result<()> {
+        let file_data = std::fs::read("./test-data/binlogs/primary_key_order.000001")?;
+        let mut binlog_file = BinlogFile::new(BinlogVersion::Version4, &file_data[..])?;
+
+        let mut tables = Vec::new();
+        let mut num_images = 0;
+
+        while let Some(ev) = binlog_file.next() {
+            let ev = ev?;
+            let Some(EventData::RowsEvent(rows_event)) = ev.read_data()? else {
+                continue;
+            };
+            let table_map_event = binlog_file.reader().get_tme(rows_event.table_id()).unwrap();
+            // Columns are `a, b, c` for `t_in_order` and `t_reversed`, `a, b, c, v` for `t_mixed`,
+            // `a, b, v` for `t_prefix` and `a, b` for `t_none`.
+            let expected: &[&str] = match table_map_event.table_name().as_ref() {
+                "t_in_order" => &["a", "b"],   // PRIMARY KEY (a, b)
+                "t_reversed" => &["a", "b"],   // PRIMARY KEY (b, a)
+                "t_mixed" => &["a", "b", "c"], // PRIMARY KEY (b, c, a)
+                "t_prefix" => &["a", "b"],     // PRIMARY KEY (b, a(10))
+                "t_none" => &[],
+                other => panic!("unexpected table {other}"),
+            };
+
+            for row in rows_event.rows(table_map_event) {
+                let (before, after) = row?;
+                for image in [before, after].into_iter().flatten() {
+                    let primary_key = image
+                        .columns_ref()
+                        .iter()
+                        .filter(|column| column.flags().contains(ColumnFlags::PRI_KEY_FLAG))
+                        .map(|column| column.name_str().into_owned())
+                        .collect::<Vec<_>>();
+                    assert_eq!(primary_key, expected, "{}", table_map_event.table_name());
+                    num_images += 1;
+                }
+            }
+            tables.push(table_map_event.table_name().into_owned());
+        }
+
+        assert_eq!(
+            tables,
+            [
+                "t_in_order",
+                "t_reversed",
+                "t_mixed",
+                "t_prefix",
+                "t_none",
+                "t_reversed"
+            ]
+        );
+        assert_eq!(num_images, 7);
+        Ok(())
+    }
 }
