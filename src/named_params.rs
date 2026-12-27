@@ -8,6 +8,8 @@
 
 use std::borrow::Cow;
 
+use crate::constants::StatusFlags;
+
 /// Appears if a statement have both named and positional parameters.
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub struct MixedParamsError;
@@ -45,7 +47,29 @@ impl<'a> ParsedNamedParams<'a> {
     ///
     /// * parameter name must start with either `_` or `a..z`
     /// * parameter name may continue with `_`, `a..z` and `0..9`
+    ///
+    /// # Note
+    ///
+    /// This function assumes the default `sql_mode`, where a backslash is an escape character
+    /// (see [`ParsedNamedParams::parse_with_status`]).
     pub fn parse(query: &'a [u8]) -> Result<Self, MixedParamsError> {
+        Self::parse_with_status(query, StatusFlags::empty())
+    }
+
+    /// Same as [`ParsedNamedParams::parse`], but respects the `sql_mode` reported in the given
+    /// status flags of the connection:
+    ///
+    /// * `SERVER_STATUS_NO_BACKSLASH_ESCAPES` - backslash is an ordinary character
+    /// * `SERVER_STATUS_ANSI_QUOTES` - backslash is an ordinary character within double quotes
+    ///   (MySql does not report this mode, only MariaDb does)
+    pub fn parse_with_status(
+        query: &'a [u8],
+        status: StatusFlags,
+    ) -> Result<Self, MixedParamsError> {
+        let no_backslash_escapes = status.contains(StatusFlags::SERVER_STATUS_NO_BACKSLASH_ESCAPES);
+        let ansi_quotes = status.contains(StatusFlags::SERVER_STATUS_ANSI_QUOTES);
+        let has_escapes = |separator| !no_backslash_escapes && !(ansi_quotes && separator == b'"');
+
         let mut state = TopLevel;
         let mut have_positional = false;
         let mut cur_param = 0;
@@ -58,7 +82,7 @@ impl<'a> ParsedNamedParams<'a> {
                 InStringLiteral(separator, in_escape) => match c {
                     _ if in_escape => state = InStringLiteral(separator, false),
                     x if *x == separator => state = TopLevel,
-                    x if *x == b'\\' => state = InStringLiteral(separator, true),
+                    b'\\' if has_escapes(separator) => state = InStringLiteral(separator, true),
                     _ => state = InStringLiteral(separator, false),
                 },
                 MaybeInNamedParam => match c {
@@ -316,6 +340,25 @@ mod test {
             result.params(),
             &[Cow::Borrowed(&b"one"[..]), Cow::Borrowed(b"three")]
         );
+    }
+
+    #[test]
+    fn backslash_depends_on_sql_mode() {
+        let default = StatusFlags::empty();
+        let no_escapes = StatusFlags::SERVER_STATUS_NO_BACKSLASH_ESCAPES;
+        let ansi_quotes = StatusFlags::SERVER_STATUS_ANSI_QUOTES;
+
+        for (status, query, expected) in [
+            (default, r"'\', ':a', :b", r"'\', '?', :b"),
+            (no_escapes, r"'\', ':a', :b", r"'\', ':a', ?"),
+            (ansi_quotes, r"'\', ':a', :b", r"'\', '?', :b"),
+            (default, r#""\", ":a", :b"#, r#""\", "?", :b"#),
+            (no_escapes, r#""\", ":a", :b"#, r#""\", ":a", ?"#),
+            (ansi_quotes, r#""\", ":a", :b"#, r#""\", ":a", ?"#),
+        ] {
+            let result = ParsedNamedParams::parse_with_status(query.as_bytes(), status).unwrap();
+            assert_eq!(result.query(), expected.as_bytes());
+        }
     }
 
     #[cfg(feature = "nightly")]
