@@ -103,7 +103,7 @@ fn chunk_decoder_wipes_consumed_input() {
     assert!(all_zero(ptr, 4 + payload.len()));
 }
 
-#[cfg(feature = "compression")]
+#[cfg(any(feature = "compression-zlib", feature = "compression-zstd"))]
 #[test]
 fn comp_decoder_wipes_consumed_input() {
     let payload = b"uncompressed-payload-in-a-compressed-envelope";
@@ -124,7 +124,7 @@ fn comp_decoder_wipes_consumed_input() {
     assert!(all_zero(ptr, 7 + payload.len()));
 }
 
-#[cfg(feature = "compression")]
+#[cfg(any(feature = "compression-zlib", feature = "compression-zstd"))]
 #[test]
 fn compress_wipes_its_input() {
     let mut src = BytesMut::from(&b"compression-input-payload"[..]);
@@ -151,12 +151,24 @@ fn growth_wipes_the_released_allocation() {
     assert_eq!(&dst[36..], &payload);
 }
 
-#[cfg(feature = "compression")]
+fn test_compression() -> Compression {
+    #[cfg(feature = "compression-zlib")]
+    {
+        Compression::default()
+    }
+    #[cfg(all(not(feature = "compression-zlib"), feature = "compression-zstd"))]
+    {
+        Compression::zstd(3)
+    }
+}
+
+#[cfg(any(feature = "compression-zlib", feature = "compression-zstd"))]
 #[test]
 fn drop_wipes_the_compressed_codec_buffers() {
     let _guard = WATCH_LOCK.lock().unwrap();
     for watch_input in [true, false] {
-        let mut codec = CompPacketCodec::new(Compression::default(), PlainPacketCodec::default());
+        let mut codec =
+            CompPacketCodec::new(test_compression(), PlainPacketCodec::default()).unwrap();
         codec.in_buf = BytesMut::from(&b"pending-input"[..]);
         codec.out_buf = BytesMut::from(&b"pending-output"[..]);
         watch(if watch_input {
@@ -169,13 +181,13 @@ fn drop_wipes_the_compressed_codec_buffers() {
     }
 }
 
-#[cfg(feature = "compression")]
+#[cfg(any(feature = "compression-zlib", feature = "compression-zstd"))]
 #[test]
 fn failed_inflate_wipes_partial_output() {
     let mut src = BytesMut::new();
     compress(
         0,
-        Compression::default(),
+        test_compression(),
         1024,
         &mut BytesMut::from(&[0x43_u8; 128][..]),
         &mut src,
@@ -193,19 +205,24 @@ fn failed_inflate_wipes_partial_output() {
     assert!(all_zero(ptr, 256));
 }
 
-#[cfg(feature = "compression")]
+#[cfg(any(feature = "compression-zlib", feature = "compression-zstd"))]
 #[test]
 fn compressed_round_trip_is_unchanged() {
-    for level in [
+    #[cfg(feature = "compression-zlib")]
+    let levels = [
         Compression::none(),
         Compression::fast(),
         Compression::default(),
         Compression::best(),
-    ] {
+    ];
+    #[cfg(all(not(feature = "compression-zlib"), feature = "compression-zstd"))]
+    let levels = [Compression::none(), Compression::zstd(3)];
+
+    for level in levels {
         let mut encoder = PacketCodec::default();
         let mut decoder = PacketCodec::default();
-        encoder.compress(level);
-        decoder.compress(level);
+        encoder.compress(level).unwrap();
+        decoder.compress(level).unwrap();
         for size in [0, 3, 61, 128 * 1024] {
             let payload: Vec<u8> = (0..size).map(|i| (i % 251) as u8).collect();
             let mut encoded = BytesMut::new();

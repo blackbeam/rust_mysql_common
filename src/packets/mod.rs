@@ -44,7 +44,10 @@ use crate::{
         },
         read_varlen_uint, unexpected_buf_eof, varlen_uint_size, write_varlen_uint,
     },
-    proto::{MyDeserialize, MySerialize},
+    proto::{
+        MyDeserialize, MySerialize,
+        codec::{Compression, error::PacketCodecError},
+    },
     value::SerializationSide,
 };
 
@@ -1906,6 +1909,7 @@ impl<'a> HandshakePacket<'a> {
     pub fn mariadb_ext_capabilities(&self) -> MariadbCapabilities {
         self.mariadb_ext_capabilities.0
     }
+
     /// Value of the default_collation field of an initial handshake packet.
     pub fn default_collation(&self) -> u8 {
         self.default_collation.0
@@ -2178,6 +2182,7 @@ pub struct HandshakeResponse<'a> {
     auth_plugin: Option<AuthPlugin<'a>>,
     connect_attributes: Option<HashMap<RawBytes<'a, LenEnc>, RawBytes<'a, LenEnc>>>,
     mariadb_ext_capabilities: Const<MariadbCapabilities, LeU32>,
+    zstd_compression_level: Option<u8>,
 }
 
 impl<'a> HandshakeResponse<'a> {
@@ -2244,6 +2249,7 @@ impl<'a> HandshakeResponse<'a> {
             }),
             max_packet_size: RawInt::new(max_packet_size),
             mariadb_ext_capabilities: Const::new(MariadbCapabilities::empty()),
+            zstd_compression_level: None,
         }
     }
 
@@ -2261,6 +2267,72 @@ impl<'a> HandshakeResponse<'a> {
 
     pub fn mariadb_ext_capabilities(&self) -> MariadbCapabilities {
         self.mariadb_ext_capabilities.0
+    }
+
+    /// Returns the zstd compression level sent to the server, if any.
+    pub fn zstd_compression_level(&self) -> Option<u8> {
+        self.zstd_compression_level
+    }
+
+    /// Sets the zstd compression level and enables the
+    /// `CLIENT_ZSTD_COMPRESSION_ALGORITHM` capability.
+    ///
+    /// The level must be between `1` and `22`; the default is `3`. In most
+    /// cases [`HandshakeResponse::with_compression`] is more convenient: it
+    /// also clears `CLIENT_COMPRESS` (MySQL prefers zlib when both flags are
+    /// set) and validates the level.
+    ///
+    /// Returns [`PacketCodecError::InvalidCompressionLevel`] if the level is
+    /// out of range.
+    pub fn with_zstd_compression_level(mut self, level: u8) -> Result<Self, PacketCodecError> {
+        if !(1..=22).contains(&level) {
+            return Err(PacketCodecError::InvalidCompressionLevel);
+        }
+        self.zstd_compression_level = Some(level);
+        self.capabilities
+            .0
+            .insert(CapabilityFlags::CLIENT_ZSTD_COMPRESSION_ALGORITHM);
+        Ok(self)
+    }
+
+    /// Configures the compression negotiated for the connection.
+    ///
+    /// Exactly one capability flag is set: `CLIENT_COMPRESS` for
+    /// [`Compression::None`] and [`Compression::Zlib`], and
+    /// `CLIENT_ZSTD_COMPRESSION_ALGORITHM` for [`Compression::Zstd`]. For zstd
+    /// the compression level is stored as well and sent as the trailing byte
+    /// of the handshake response. Previously set compression capability flags
+    /// are cleared.
+    ///
+    /// MySQL prefers zlib when both `CLIENT_COMPRESS` and
+    /// `CLIENT_ZSTD_COMPRESSION_ALGORITHM` are advertised, so a client that
+    /// wants zstd must not set `CLIENT_COMPRESS`; this method does that for
+    /// you. To disable compression entirely, do not call this method.
+    ///
+    /// Returns [`PacketCodecError::InvalidCompressionLevel`] if the level is
+    /// out of range.
+    pub fn with_compression(mut self, compression: Compression) -> Result<Self, PacketCodecError> {
+        compression.validate()?;
+
+        self.capabilities.0.remove(CapabilityFlags::CLIENT_COMPRESS);
+        self.capabilities
+            .0
+            .remove(CapabilityFlags::CLIENT_ZSTD_COMPRESSION_ALGORITHM);
+        self.zstd_compression_level = None;
+
+        match compression {
+            Compression::None | Compression::Zlib(_) => {
+                self.capabilities.0.insert(CapabilityFlags::CLIENT_COMPRESS);
+            }
+            Compression::Zstd(level) => {
+                self.capabilities
+                    .0
+                    .insert(CapabilityFlags::CLIENT_ZSTD_COMPRESSION_ALGORITHM);
+                self.zstd_compression_level = Some(level as u8);
+            }
+        }
+
+        Ok(self)
     }
 
     pub fn collation(&self) -> u8 {
@@ -2338,6 +2410,13 @@ impl<'de> MyDeserialize<'de> for HandshakeResponse<'de> {
             connect_attributes = Some(deserialize_connect_attrs(&mut *buf)?);
         }
 
+        let zstd_compression_level =
+            if client_flags.0 & CapabilityFlags::CLIENT_ZSTD_COMPRESSION_ALGORITHM.bits() > 0 {
+                Some(buf.parse::<RawInt<u8>>(())?.0)
+            } else {
+                None
+            };
+
         Ok(Self {
             capabilities: Const::new(CapabilityFlags::from_bits_truncate(client_flags.0)),
             max_packet_size,
@@ -2350,6 +2429,7 @@ impl<'de> MyDeserialize<'de> for HandshakeResponse<'de> {
             mariadb_ext_capabilities: Const::new(MariadbCapabilities::from_bits_truncate(
                 mariadb_flags.0,
             )),
+            zstd_compression_level,
         })
     }
 }
@@ -2383,6 +2463,14 @@ impl MySerialize for HandshakeResponse<'_> {
                 name.serialize(&mut *buf);
                 value.serialize(&mut *buf);
             }
+        }
+
+        if self
+            .capabilities
+            .0
+            .contains(CapabilityFlags::CLIENT_ZSTD_COMPRESSION_ALGORITHM)
+        {
+            buf.put_u8(self.zstd_compression_level.unwrap_or(3));
         }
     }
 }
@@ -4580,6 +4668,128 @@ mod test {
         let mut output = Vec::new();
         hsp.serialize(&mut output);
         assert_eq!(&output, HSP);
+    }
+
+    #[test]
+    fn should_roundtrip_zstd_compression_level_in_handshake_response() {
+        let mut attrs = HashMap::new();
+        attrs.insert("key".to_string(), "value".to_string());
+        let response = HandshakeResponse::new(
+            Some(&[][..]),
+            (8u16, 0, 0),
+            Some(&b"root"[..]),
+            None::<&'static [u8]>,
+            None,
+            CapabilityFlags::CLIENT_ZSTD_COMPRESSION_ALGORITHM,
+            Some(attrs),
+            0,
+        )
+        .with_zstd_compression_level(7)
+        .unwrap();
+
+        let mut buf = Vec::new();
+        response.serialize(&mut buf);
+
+        let parsed = HandshakeResponse::deserialize((), &mut ParseBuf(&buf)).unwrap();
+        assert_eq!(parsed.zstd_compression_level(), Some(7));
+        assert!(
+            parsed
+                .capabilities()
+                .contains(CapabilityFlags::CLIENT_ZSTD_COMPRESSION_ALGORITHM)
+        );
+    }
+
+    fn handshake_response_without_compression() -> HandshakeResponse<'static> {
+        HandshakeResponse::new(
+            Some(&[][..]),
+            (8u16, 0, 0),
+            Some(&b"root"[..]),
+            None::<&'static [u8]>,
+            None,
+            CapabilityFlags::empty(),
+            None,
+            0,
+        )
+    }
+
+    #[test]
+    fn with_compression_sets_exactly_one_capability() {
+        let zlib = handshake_response_without_compression()
+            .with_compression(Compression::Zlib(6))
+            .unwrap();
+        assert!(
+            zlib.capabilities()
+                .contains(CapabilityFlags::CLIENT_COMPRESS)
+        );
+        assert!(
+            !zlib
+                .capabilities()
+                .contains(CapabilityFlags::CLIENT_ZSTD_COMPRESSION_ALGORITHM)
+        );
+        assert_eq!(zlib.zstd_compression_level(), None);
+
+        let zstd = handshake_response_without_compression()
+            .with_compression(Compression::Zstd(7))
+            .unwrap();
+        assert!(
+            !zstd
+                .capabilities()
+                .contains(CapabilityFlags::CLIENT_COMPRESS)
+        );
+        assert!(
+            zstd.capabilities()
+                .contains(CapabilityFlags::CLIENT_ZSTD_COMPRESSION_ALGORITHM)
+        );
+        assert_eq!(zstd.zstd_compression_level(), Some(7));
+
+        let none = handshake_response_without_compression()
+            .with_compression(Compression::none())
+            .unwrap();
+        assert!(
+            none.capabilities()
+                .contains(CapabilityFlags::CLIENT_COMPRESS)
+        );
+        assert_eq!(none.zstd_compression_level(), None);
+    }
+
+    #[test]
+    fn with_compression_clears_a_previous_compression_capability() {
+        let response = handshake_response_without_compression()
+            .with_compression(Compression::Zlib(6))
+            .unwrap()
+            .with_compression(Compression::Zstd(3))
+            .unwrap();
+        assert!(
+            response
+                .capabilities()
+                .contains(CapabilityFlags::CLIENT_ZSTD_COMPRESSION_ALGORITHM)
+        );
+        assert!(
+            !response
+                .capabilities()
+                .contains(CapabilityFlags::CLIENT_COMPRESS)
+        );
+    }
+
+    #[test]
+    fn with_compression_rejects_invalid_levels() {
+        for compression in [
+            Compression::Zlib(10),
+            Compression::Zstd(0),
+            Compression::Zstd(23),
+        ] {
+            assert!(matches!(
+                handshake_response_without_compression().with_compression(compression),
+                Err(PacketCodecError::InvalidCompressionLevel)
+            ));
+        }
+
+        for level in [0, 23] {
+            assert!(matches!(
+                handshake_response_without_compression().with_zstd_compression_level(level),
+                Err(PacketCodecError::InvalidCompressionLevel)
+            ));
+        }
     }
 
     #[test]
