@@ -123,7 +123,11 @@ pub fn build_test_libs() {
     println!("cargo:rustc-link-search=native={}", libdir.display());
     println!("cargo:rustc-link-lib=wrapper");
     println!("cargo:rustc-link-lib=strings");
+    // `cc::Build::cargo_metadata(false)` suppresses the automatic link to the
+    // C++ standard library, so add it manually (libstrings contains C++ code).
     if cfg!(target_os = "macos") {
         println!("cargo:rustc-link-lib=c++");
+    } else {
+        println!("cargo:rustc-link-lib=stdc++");
     }
 }

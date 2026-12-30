@@ -21,20 +21,53 @@ jobs:
         run: cargo fmt -- --check
       - name: No default features
         run: cargo check --quiet --no-default-features
-      - name: Features subsets
-        run: |
-          ruby -e "fs=['bigdecimal', 'chrono', 'rust_decimal', 'time', 'frunk', 'derive', 'compression-zlib', 'compression-zstd', 'binlog', 'client_ed25519', 'client_parsec', 'builtin_crypto']; \
-            (1..fs.length).each do |n| puts fs.combination(n).to_a.map {|x| x.join(\" \")}.join(\"\n\"); end" \
-          | while read -r line; do \
-            echo "$line" && cargo check --quiet --tests --no-default-features --features "flate2/zlib test $line" --profile features-subsets; \
-          done
       - name: Build
         run: cargo build
+
+  features:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3]
+    env:
+      SUBSET_SHARDS: 4
+
+    steps:
+      - uses: actions/checkout@v4
+      - name: Features subsets
+        env:
+          SHARD: ${{ matrix.shard }}
+        run: |
+          ruby -e "fs=['bigdecimal', 'chrono', 'rust_decimal', 'time', 'frunk', 'derive', 'compression-zlib', 'compression-zstd', 'binlog', 'client_ed25519', 'client_parsec', 'builtin_crypto']; i=0; (1..fs.length).each do |n| fs.combination(n).each do |c| puts c.join(' ') if i % ENV['SUBSET_SHARDS'].to_i == ENV['SHARD'].to_i; i += 1; end; end" \
+          | while read -r line; do
+            extra=""
+            case "$line" in *compression-zlib*) extra=" flate2/zlib" ;; esac
+            echo "$line" && cargo check --quiet --tests --no-default-features --features "test $line$extra" --profile features-subsets
+          done
+
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: default
+            args: --features test
+          - name: no compression
+            args: --no-default-features --features test
+          - name: zstd only
+            args: --no-default-features --features compression-zstd,test
+          # `nightly` enables `#![feature(test)]` and requires a nightly
+          # compiler, so `--all-features` cannot be used on stable. This list
+          # contains every other feature.
+          - name: all except nightly
+            args: --no-default-features --features test,compression-zlib,compression-zstd,flate2/zlib,zeroize,binlog,bigdecimal,chrono,rust_decimal,time,frunk,derive,client_ed25519,client_parsec,builtin_crypto
+
+    steps:
+      - uses: actions/checkout@v4
       - name: Run tests
-        run: cargo test --features test
-      - name: Run tests without built-in crypto
-        run: cargo test --no-default-features --features "flate2/zlib test"
-      - name: Run codec tests with zeroize
-        run: cargo test --features "test zeroize" --lib proto::codec
+        run: cargo test ${{ matrix.args }}
       - name: Run derive tests
+        if: matrix.name == 'default'
         run: (cd derive && cargo test)
