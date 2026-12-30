@@ -90,9 +90,10 @@ strip = "debuginfo"
 incremental = false
 
 [features]
-default = ["compression", "flate2/zlib", "derive", "builtin_crypto"]
+default = ["compression-zlib", "flate2/zlib", "derive", "builtin_crypto"]
 test = ["derive", "time", "bindgen", "dep:cc", "dep:cmake", "dep:subprocess"]
-compression = ["dep:flate2"]
+compression-zlib = ["dep:flate2"]
+compression-zstd = ["dep:zstd"]
 derive = ["mysql-common-derive"]
 binlog = ["bitvec", "dep:zstd", "dep:crc32fast", "dep:base64"]
 nightly = ["test"]
@@ -112,7 +113,8 @@ zeroize = ['dep:zeroize']
 rustdoc-args = ["--cfg", "docsrs"]
 no-default-features = true
 features = [
-    "compression",
+    "compression-zlib",
+    "compression-zstd",
     "flate2/zlib",
     "time",
     "rust_decimal",

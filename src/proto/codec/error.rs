@@ -14,6 +14,8 @@ pub enum PacketCodecError {
     PacketTooLarge,
     PacketsOutOfSync,
     BadCompressedPacketHeader,
+    FeatureRequired(&'static str),
+    InvalidCompressionLevel,
 }
 
 impl From<io::Error> for PacketCodecError {
@@ -32,6 +34,12 @@ impl fmt::Display for PacketCodecError {
             PacketCodecError::PacketsOutOfSync => f.write_str("Packets out of sync"),
             PacketCodecError::BadCompressedPacketHeader => {
                 f.write_str("Bad compressed packet header")
+            }
+            PacketCodecError::FeatureRequired(feature) => {
+                write!(f, "`{feature}` feature is required for compression")
+            }
+            PacketCodecError::InvalidCompressionLevel => {
+                f.write_str("Invalid compression level (zlib: 0..=9, zstd: 1..=22)")
             }
         }
     }

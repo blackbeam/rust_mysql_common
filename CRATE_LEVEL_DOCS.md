@@ -85,17 +85,37 @@ implementing the [`ChallengeResponsePlugin`] trait.
 | `time`           | Enables `time` v0.3.x types support                  | 🔴      |
 | `frunk`          | Enables `FromRow` for `frunk::Hlist!` types          | 🔴      |
 | `derive`         | Enables [`FromValue` and `FromRow` derive macros][2] | 🟢      |
-| `compression`    | Enables the compressed protocol (requires a `flate2` backend) | 🟢 |
+| `compression-zlib` | Enables the compressed protocol with zlib       | 🟢      |
+| `compression-zstd` | Enables the compressed protocol with zstd       | 🔴      |
 | `binlog`         | Binlog-related functionality                         | 🔴      |
 | `builtin_crypto` | Built-in crypto primitives used by `mysql_native_password`, `caching_sha2_password` and `sha256_password` | 🟢      |
 | `client_ed25519` | Enables [ed25519] authentication plugin support      | 🔴      |
 | `client_parsec`  | Enables [parsec] authentication plugin support       | 🔴      |
 | `zeroize`        | Best-effort wiping of the packet codec's buffers     | 🔴      |
 
-> The `compression` feature does not select a `flate2` backend by itself. Default
+> `compression-zlib` does not select a `flate2` backend by itself. Default
 > features use `flate2/zlib`; if you disable default features, enable one of
 > `flate2/zlib`, `flate2/rust_backend`, `flate2/zlib-ng`, etc. together with
-> `compression`.
+> `compression-zlib`. `compression-zstd` is opt-in and requires MySQL 8.0.18+.
+
+### Compression negotiation
+
+`Compression` selects the algorithm and its level: `Compression::zlib(level)`
+(0..=9, default 6) or `Compression::zstd(level)` (1..=22, default 3).
+`Compression::None` uses the compressed protocol framing with uncompressed
+payloads. The algorithm is negotiated per connection through
+`CLIENT_COMPRESS` (zlib) or `CLIENT_ZSTD_COMPRESSION_ALGORITHM` (zstd); see
+`CompressionAlgorithm::capability()`. If a client advertises both flags, MySQL
+prefers zlib.
+
+`HandshakeResponse::with_compression(compression)` sets exactly one capability
+flag (clearing the other) and, for zstd, stores the compression level that is
+sent as the trailing byte of the handshake response. After authentication pass
+the same `Compression` value to `PacketCodec::compress`; it returns
+`PacketCodecError::FeatureRequired` if the algorithm's Cargo feature is
+disabled and `PacketCodecError::InvalidCompressionLevel` if the level is out of
+range. `CompressionAlgorithm::is_available()` reports whether an algorithm is
+compiled in.
 
 Without the `builtin_crypto` feature the crate links no digest or cipher implementation.
 The `mysql_native_password`, `caching_sha2_password`, `sha256_password` and [parsec] plugins
