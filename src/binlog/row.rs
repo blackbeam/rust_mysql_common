@@ -172,7 +172,11 @@ impl<'de> MyDeserialize<'de> for BinlogRow {
         let mut signedness_iterator = opt_meta_extractor.iter_signedness();
         let mut charset_iter = opt_meta_extractor.iter_charset();
         let mut enum_and_set_charset_iter = opt_meta_extractor.iter_enum_and_set_charset();
-        let mut primary_key_iter = opt_meta_extractor.iter_primary_key();
+        // Primary key columns are listed in the key order, that may differ from the column order.
+        let mut primary_key = opt_meta_extractor
+            .iter_primary_key()
+            .collect::<io::Result<Vec<_>>>()?;
+        primary_key.sort_unstable();
         let mut column_name_iter = opt_meta_extractor.iter_column_name();
 
         // Column metadata is read in one pass, because `TableMapEvent::get_column_metadata`
@@ -249,11 +253,7 @@ impl<'de> MyDeserialize<'de> for BinlogRow {
                 column_flags |= ColumnFlags::UNSIGNED_FLAG;
             }
 
-            if primary_key_iter
-                .next_if(|next| next.is_err() || next.as_ref().ok() == Some(&(i as u64)))
-                .transpose()?
-                .is_some()
-            {
+            if primary_key.binary_search(&(i as u64)).is_ok() {
                 column_flags |= ColumnFlags::PRI_KEY_FLAG;
             }
 
