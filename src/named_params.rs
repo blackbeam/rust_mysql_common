@@ -8,7 +8,7 @@
 
 use std::borrow::Cow;
 
-use crate::constants::StatusFlags;
+use crate::constants::SqlMode;
 
 /// Appears if a statement have both named and positional parameters.
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
@@ -29,6 +29,8 @@ enum ParserState {
     InCComment,
     MaybeExitCComment,
     InQuotedIdentifier,
+    InBracketIdentifier,
+    MaybeEndBracketIdentifier,
 }
 
 use self::ParserState::*;
@@ -51,23 +53,34 @@ impl<'a> ParsedNamedParams<'a> {
     /// # Note
     ///
     /// This function assumes the default `sql_mode`, where a backslash is an escape character
-    /// (see [`ParsedNamedParams::parse_with_status`]).
+    /// (see [`ParsedNamedParams::parse_with_sql_mode`]).
     pub fn parse(query: &'a [u8]) -> Result<Self, MixedParamsError> {
-        Self::parse_with_status(query, StatusFlags::empty())
+        Self::parse_with_sql_mode(query, SqlMode::empty())
     }
 
-    /// Same as [`ParsedNamedParams::parse`], but respects the `sql_mode` reported in the given
-    /// status flags of the connection:
+    /// Same as [`ParsedNamedParams::parse`], but respects the given `sql_mode`.
     ///
-    /// * `SERVER_STATUS_NO_BACKSLASH_ESCAPES` - backslash is an ordinary character
-    /// * `SERVER_STATUS_ANSI_QUOTES` - backslash is an ordinary character within double quotes
-    ///   (MySql does not report this mode, only MariaDb does)
-    pub fn parse_with_status(
+    /// Only the modes that affect the lexical structure of a query are taken into account:
+    ///
+    /// * `MODE_NO_BACKSLASH_ESCAPES` - a backslash is an ordinary character;
+    /// * `MODE_ANSI_QUOTES` - a backslash is an ordinary character within double quotes;
+    /// * `MODE_MSSQL` - bracket-quoted identifiers (`[...]`) are recognized; implies
+    ///   `MODE_ANSI_QUOTES`.
+    ///
+    /// All other flags are ignored. Pass the effective value of the connection's `@@sql_mode`
+    /// (which includes modes implied by composite sql_mode values).
+    ///
+    /// Note that MariaDB's `ORACLE` SQL mode also treats `:ident` and `:NUM` as server-side
+    /// parameter markers. This is not handled here: a lowercase `:ident` is still parsed as a
+    /// named parameter (which is valid after being rewritten to `?`), while `:NUM` is left to
+    /// the server.
+    pub fn parse_with_sql_mode(
         query: &'a [u8],
-        status: StatusFlags,
+        sql_mode: SqlMode,
     ) -> Result<Self, MixedParamsError> {
-        let no_backslash_escapes = status.contains(StatusFlags::SERVER_STATUS_NO_BACKSLASH_ESCAPES);
-        let ansi_quotes = status.contains(StatusFlags::SERVER_STATUS_ANSI_QUOTES);
+        let no_backslash_escapes = sql_mode.contains(SqlMode::MODE_NO_BACKSLASH_ESCAPES);
+        let mssql = sql_mode.contains(SqlMode::MODE_MSSQL);
+        let ansi_quotes = sql_mode.contains(SqlMode::MODE_ANSI_QUOTES) || mssql;
         let has_escapes = |separator| !no_backslash_escapes && !(ansi_quotes && separator == b'"');
 
         let mut state = TopLevel;
@@ -145,6 +158,19 @@ impl<'a> ParsedNamedParams<'a> {
                         state = TopLevel
                     }
                 }
+                InBracketIdentifier => {
+                    if *c == b']' {
+                        state = MaybeEndBracketIdentifier
+                    }
+                }
+                MaybeEndBracketIdentifier => {
+                    if *c == b']' {
+                        // `]]` is an escaped closing bracket.
+                        state = InBracketIdentifier
+                    } else {
+                        rematch = true;
+                    }
+                }
             }
             if rematch {
                 have_positional |= *c == b'?';
@@ -156,6 +182,7 @@ impl<'a> ParsedNamedParams<'a> {
                     b'\'' => InStringLiteral(b'\'', false),
                     b'"' => InStringLiteral(b'"', false),
                     b'`' => InQuotedIdentifier,
+                    b'[' if mssql => InBracketIdentifier,
                     _ => TopLevel,
                 }
             }
@@ -344,11 +371,11 @@ mod test {
 
     #[test]
     fn backslash_depends_on_sql_mode() {
-        let default = StatusFlags::empty();
-        let no_escapes = StatusFlags::SERVER_STATUS_NO_BACKSLASH_ESCAPES;
-        let ansi_quotes = StatusFlags::SERVER_STATUS_ANSI_QUOTES;
+        let default = SqlMode::empty();
+        let no_escapes = SqlMode::MODE_NO_BACKSLASH_ESCAPES;
+        let ansi_quotes = SqlMode::MODE_ANSI_QUOTES;
 
-        for (status, query, expected) in [
+        for (sql_mode, query, expected) in [
             (default, r"'\', ':a', :b", r"'\', '?', :b"),
             (no_escapes, r"'\', ':a', :b", r"'\', ':a', ?"),
             (ansi_quotes, r"'\', ':a', :b", r"'\', '?', :b"),
@@ -356,9 +383,67 @@ mod test {
             (no_escapes, r#""\", ":a", :b"#, r#""\", ":a", ?"#),
             (ansi_quotes, r#""\", ":a", :b"#, r#""\", ":a", ?"#),
         ] {
-            let result = ParsedNamedParams::parse_with_status(query.as_bytes(), status).unwrap();
+            let result =
+                ParsedNamedParams::parse_with_sql_mode(query.as_bytes(), sql_mode).unwrap();
             assert_eq!(result.query(), expected.as_bytes());
         }
+    }
+
+    #[test]
+    fn mssql_bracket_identifiers() {
+        let result = ParsedNamedParams::parse_with_sql_mode(
+            b"SELECT [a?b], [c:d], [e]]f], :x",
+            SqlMode::MODE_MSSQL,
+        )
+        .unwrap();
+        assert_eq!(result.query(), b"SELECT [a?b], [c:d], [e]]f], ?");
+        assert_eq!(result.params(), cows!(b"x"));
+    }
+
+    #[test]
+    fn mssql_brackets_require_the_flag() {
+        let result =
+            ParsedNamedParams::parse_with_sql_mode(b"SELECT [a:b], :x", SqlMode::empty()).unwrap();
+        assert_eq!(result.query(), b"SELECT [a?], ?");
+        assert_eq!(result.params(), cows!(b"b", b"x"));
+    }
+
+    #[test]
+    fn mssql_implies_ansi_quotes() {
+        let result =
+            ParsedNamedParams::parse_with_sql_mode(br#"SELECT 1 AS "a\", :x"#, SqlMode::MODE_MSSQL)
+                .unwrap();
+        assert_eq!(result.query(), br#"SELECT 1 AS "a\", ?"#);
+        assert_eq!(result.params(), cows!(b"x"));
+    }
+
+    #[test]
+    fn mssql_keeps_single_quote_escapes() {
+        let result =
+            ParsedNamedParams::parse_with_sql_mode(br"'\', ':a', :b", SqlMode::MODE_MSSQL).unwrap();
+        assert_eq!(result.query(), br"'\', '?', :b");
+        assert_eq!(result.params(), cows!(b"a"));
+    }
+
+    #[test]
+    fn combined_named_params_flags() {
+        let sql_mode =
+            SqlMode::MODE_NO_BACKSLASH_ESCAPES | SqlMode::MODE_ANSI_QUOTES | SqlMode::MODE_MSSQL;
+        let result =
+            ParsedNamedParams::parse_with_sql_mode(br#"SELECT [a?b], '\', "a\b", :x"#, sql_mode)
+                .unwrap();
+        assert_eq!(result.query(), br#"SELECT [a?b], '\', "a\b", ?"#);
+        assert_eq!(result.params(), cows!(b"x"));
+    }
+
+    #[test]
+    fn unrelated_sql_modes_are_ignored() {
+        let sql_mode = SqlMode::MODE_PIPES_AS_CONCAT
+            | SqlMode::MODE_IGNORE_SPACE
+            | SqlMode::MODE_ONLY_FULL_GROUP_BY;
+        let result = ParsedNamedParams::parse_with_sql_mode(br"'\', ':a', :b", sql_mode).unwrap();
+        assert_eq!(result.query(), br"'\', '?', :b");
+        assert_eq!(result.params(), cows!(b"a"));
     }
 
     #[cfg(feature = "nightly")]
